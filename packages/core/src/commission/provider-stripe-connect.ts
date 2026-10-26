@@ -10,6 +10,7 @@
  */
 import type Stripe from 'stripe';
 import type { PayoutProvider, PayoutStatus, ProviderTransaction } from './types.js';
+import { PayoutProviderError } from './provider-errors.js';
 
 export interface StripeConnectProviderOptions {
   stripe: Stripe;
@@ -56,13 +57,13 @@ export class StripeConnectProvider implements PayoutProvider {
   }): Promise<{ providerTransactionId: string; status: PayoutStatus }> {
     const accountId = await this.resolveAccountId(input.referrerUserId);
     if (!accountId) {
-      throw new Error(`Stripe Connect 账户不存在：${input.referrerUserId}`);
+      throw new PayoutProviderError(`Stripe Connect 账户不存在：${input.referrerUserId}`, { definitive: true });
     }
     // Layer 4：idempotencyKey = payoutId，Stripe 侧保证同 key 不重复转账
     const transfer = await this.stripe.transfers.create(
       {
         amount: input.amount,
-        currency: input.currency,
+        currency: input.currency.toLowerCase(),
         destination: accountId,
         metadata: { payoutId: input.payoutId, referrerUserId: input.referrerUserId },
       },
@@ -76,13 +77,17 @@ export class StripeConnectProvider implements PayoutProvider {
     return transferStatus(transfer);
   }
 
-  /** 处理 Connect webhook：transfer.reversed → RETURNED（佣金由 PayoutService 回滚） */
+  /**
+   * 处理 Connect webhook：transfer.reversed → RETURNED（佣金由 PayoutService 回滚）。
+   * 该事件在「部分冲回」时也会触发;只有 transfer.reversed === true(全额冲回)才算打款退回,
+   * 部分冲回的钱推荐人仍收到了大头,交人工处理。
+   */
   async handleProviderEvent(rawEvent: unknown): Promise<{ payoutId: string; status: PayoutStatus } | null> {
     const event = rawEvent as Stripe.Event | null;
     if (!event || event.type !== 'transfer.reversed') return null;
     const transfer = event.data.object as Stripe.Transfer;
     const payoutId = transfer.metadata?.payoutId;
-    if (!payoutId) return null;
+    if (!payoutId || transfer.reversed !== true) return null;
     return { payoutId, status: 'RETURNED' };
   }
 
@@ -94,6 +99,8 @@ export class StripeConnectProvider implements PayoutProvider {
       limit: 100,
     };
     for await (const transfer of this.stripe.transfers.list(params)) {
+      // 平台账户上可能还有与本系统无关的转账:只对账本系统发起的(带 payoutId 元数据)
+      if (!transfer.metadata?.['payoutId']) continue;
       result.push({
         providerTransactionId: transfer.id,
         amount: transfer.amount,

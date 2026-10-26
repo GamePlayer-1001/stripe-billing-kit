@@ -8,14 +8,35 @@
  * - 登录态端点：req.userId 为空 → 401
  * - 仅本人端点：路径 :userId ≠ req.userId → 403
  * - 管理端点：req.isAdmin !== true → 403
- * - validate-code 为公开端点：限流（IP + code 双维度）由适配层/网关实现，core 不做
+ * - validate-code 为公开端点（可被枚举邀请码）：core 与内置适配器都不做限流，由网关 / 反向代理限流，
+ *   或在适配器上传 `rateLimit` 钩子（返回 false → 429），建议 IP + code 双维度
+ * - payouts/paypal-webhook 为公开端点：调用 PayPal 验签接口(需 PayPalProvider.webhookId)，未验签的事件一律拒绝
  */
 import type { BillingContext } from '../config.js';
 import type { BillingHttpRequest, BillingHttpResponse } from '../http.js';
+import type { CommissionRow } from './types.js';
 
 const json = (status: number, body: unknown): BillingHttpResponse => ({ status, body });
 const unauthorized = () => json(401, { error: 'unauthorized', message: '请先登录' });
 const forbidden = () => json(403, { error: 'forbidden', message: '无权访问' });
+
+/**
+ * 推荐人自己看到的佣金明细:不含 rateBreakdown(手续费 / 规则内部演算)、orderId(Stripe 订单 ID)等内部字段。
+ * 管理员(req.isAdmin)看完整行。
+ */
+function toPublicCommission(row: CommissionRow) {
+  return {
+    id: row.id,
+    planKey: row.planKey,
+    amount: row.amount,
+    currency: row.currency,
+    tierLevel: row.tierLevel,
+    status: row.status,
+    createdAt: row.createdAt,
+    /** 冻结期截止(此后才会进入结算) */
+    validUntil: row.validUntil,
+  };
+}
 
 /** 解析分页参数：limit 默认 20（1~100），offset 默认 0（≥0） */
 function parsePagination(query: Record<string, string | undefined> | undefined): {
@@ -91,7 +112,7 @@ export async function handleCommissionRequest(
     if (req.userId !== targetUserId && !req.isAdmin) return forbidden();
     const { limit, offset } = parsePagination(req.query);
     const rows = await engine.storage.listCommissionsByReferrer(targetUserId, { limit, offset });
-    return json(200, { items: rows, limit, offset });
+    return json(200, { items: req.isAdmin ? rows : rows.map(toPublicCommission), limit, offset });
   }
 
   // ── GET referrals/:userId/stats：邀请统计（登录态，仅本人；转化率等派生指标在此计算） ──
@@ -188,14 +209,19 @@ export async function handleCommissionRequest(
   if (route === 'POST admin/payouts') {
     if (!payouts) return null;
     if (!req.isAdmin) return forbidden();
-    const body = (req.jsonBody ?? {}) as { referrerUserId?: unknown; commissionIds?: unknown };
+    const body = (req.jsonBody ?? {}) as { referrerUserId?: unknown; commissionIds?: unknown; respectHoldPeriod?: unknown };
     if (typeof body.referrerUserId !== 'string' || !body.referrerUserId) {
       return json(400, { error: 'invalid_request', message: 'referrerUserId 必填' });
     }
     const commissionIds = Array.isArray(body.commissionIds)
       ? body.commissionIds.filter((id): id is string => typeof id === 'string')
       : undefined;
-    const result = await payouts.createPayout({ referrerUserId: body.referrerUserId, commissionIds });
+    const result = await payouts.createPayout({
+      referrerUserId: body.referrerUserId,
+      commissionIds,
+      // 默认不按冻结期过滤(管理员的明确动作);传 respectHoldPeriod: true 则只结算已过退款观察期的佣金
+      respectHoldPeriod: body.respectHoldPeriod === true,
+    });
     if (!result.created) {
       return json(409, { error: 'payout_rejected', reason: result.reason, missingSteps: result.missingSteps });
     }
@@ -229,6 +255,13 @@ export async function handleCommissionRequest(
     if (!req.isAdmin) return forbidden();
     const payoutId = decodeURIComponent(mPayoutStatus[1]!);
     const body = (req.jsonBody ?? {}) as { status?: unknown; failureReason?: unknown };
+    // 只有线下(MANUAL)通道由人工标记结果;Stripe Connect / PayPal 以通道回执为准,不允许后台手动覆盖
+    if (payouts.providerName !== 'MANUAL') {
+      return json(409, {
+        error: 'manual_status_not_allowed',
+        message: `${payouts.providerName} 通道的打款状态以通道回执为准,不能手动标记`,
+      });
+    }
     if (
       body.status !== 'PROCESSING' && body.status !== 'SUCCEEDED' && body.status !== 'FAILED' &&
       body.status !== 'UNCLAIMED' && body.status !== 'RETURNED'
@@ -243,6 +276,21 @@ export async function handleCommissionRequest(
       return json(409, { error: 'invalid_state', message: '打款不存在或状态不允许该流转' });
     }
     return json(200, { ok: true, status: body.status });
+  }
+
+  // ── POST payouts/paypal-webhook：PayPal 打款回调（公开，需验签；适配器须传 raw body 与原始请求头） ──
+  if (route === 'POST payouts/paypal-webhook') {
+    if (!payouts || payouts.providerName !== 'PAYPAL') return null;
+    if (req.rawBody == null) {
+      return json(500, { error: 'config', message: '适配器未传入 raw body,PayPal webhook 无法验签' });
+    }
+    try {
+      await payouts.handleProviderEvent({ headers: req.headers, rawBody: String(req.rawBody) });
+    } catch (err) {
+      // 验签失败 / 载荷非法 → 400,让 PayPal 按其重试策略处理
+      return json(400, { error: 'webhook_verification', message: err instanceof Error ? err.message : String(err) });
+    }
+    return json(200, { ok: true });
   }
 
   return null;

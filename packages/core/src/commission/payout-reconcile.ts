@@ -97,10 +97,14 @@ export async function reconcilePayouts(opts: PayoutReconcileOptions): Promise<Pa
   const { storage, provider, from, to, pageSize = 100, logger } = opts;
   const startedAt = Date.now();
 
-  const [internal, providerTxs] = await Promise.all([
-    listInternalPayouts(storage, provider.name, from, to, pageSize),
-    provider.listTransactions(from, to),
-  ]);
+  const internal = await listInternalPayouts(storage, provider.name, from, to, pageSize);
+  // 通道支持按流水号精确查询时用它(如 PayPal);否则按时段列流水
+  const providerTxs = provider.lookupTransactions
+    ? await provider.lookupTransactions(
+        internal.map((p) => p.providerTransactionId).filter((id): id is string => Boolean(id)),
+      )
+    : await provider.listTransactions(from, to);
+  const detectMissingInternal = !provider.lookupTransactions;
 
   const txById = new Map(providerTxs.map((t) => [t.providerTransactionId, t]));
   const mismatches: PayoutMismatch[] = [];
@@ -125,7 +129,15 @@ export async function reconcilePayouts(opts: PayoutReconcileOptions): Promise<Pa
       continue;
     }
     txById.delete(payout.providerTransactionId); // 剩余的即"通道有内部无"
-    if (tx.amount !== payout.amount) {
+    if (tx.currency.toLowerCase() !== payout.currency.toLowerCase()) {
+      mismatches.push({
+        kind: 'AMOUNT_MISMATCH',
+        providerTransactionId: payout.providerTransactionId,
+        payoutId: payout.id,
+        internalAmount: payout.amount,
+        providerAmount: tx.amount,
+      });
+    } else if (tx.amount !== payout.amount) {
       mismatches.push({
         kind: 'AMOUNT_MISMATCH',
         providerTransactionId: payout.providerTransactionId,
@@ -147,7 +159,7 @@ export async function reconcilePayouts(opts: PayoutReconcileOptions): Promise<Pa
   }
 
   // 通道 → 内部（剩余未匹配的通道流水）
-  for (const tx of txById.values()) {
+  for (const tx of detectMissingInternal ? txById.values() : []) {
     mismatches.push({
       kind: 'MISSING_INTERNAL',
       providerTransactionId: tx.providerTransactionId,

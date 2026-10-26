@@ -5,10 +5,11 @@ import type { BillingConfig } from '../config.js';
 import { InMemoryCommissionStorage } from './storage-memory.js';
 import { ReferralService } from './referrals.js';
 import { CommissionEngine } from './engine.js';
-import type { CommissionRuleRow } from './types.js';
+import { ManualPayoutProvider, PayoutService } from './payouts.js';
+import type { CommissionRuleRow, PayoutProvider, PayoutStatus } from './types.js';
 
 /** 组装启用佣金模块的完整 BillingConfig */
-function setup(opts?: { requireReview?: boolean }) {
+function setup(opts?: { requireReview?: boolean; provider?: PayoutProvider }) {
   const storage = new InMemoryCommissionStorage();
   const referrals = new ReferralService({ storage, inviteLinkTemplate: 'https://app.test/r/{CODE}' });
   const engine = new CommissionEngine({ config: { programId: 'default', storage } });
@@ -30,8 +31,9 @@ function setup(opts?: { requireReview?: boolean }) {
     priority: 0,
   };
   storage.addRule(rule);
-  const config: BillingConfig = testConfig({ commission: { engine, referrals } });
-  return { storage, referrals, engine, config };
+  const payouts = new PayoutService({ engine, provider: opts?.provider ?? new ManualPayoutProvider() });
+  const config: BillingConfig = testConfig({ commission: { engine, referrals, payouts } });
+  return { storage, referrals, engine, payouts, config };
 }
 
 function req(partial: Partial<BillingHttpRequest>): BillingHttpRequest {
@@ -116,6 +118,24 @@ describe('commission REST 端点', () => {
     expect(admin.status).toBe(200);
   });
 
+  it('推荐人看到的明细不含内部演算字段(rateBreakdown / orderId …);管理员看完整行', async () => {
+    const s = setup();
+    await seedCommission(s, 'order_shape');
+
+    const mine = (await handleBillingRequest(s.config, req({ method: 'GET', path: 'referrals/referrer/commissions', userId: 'referrer' }))).body as {
+      items: Array<Record<string, unknown>>;
+    };
+    expect(Object.keys(mine.items[0]!).sort()).toEqual(['amount', 'createdAt', 'currency', 'id', 'planKey', 'status', 'tierLevel', 'validUntil']);
+    expect(mine.items[0]).not.toHaveProperty('rateBreakdown');
+    expect(mine.items[0]).not.toHaveProperty('orderId');
+
+    const admin = (await handleBillingRequest(s.config, req({ method: 'GET', path: 'referrals/referrer/commissions', userId: 'ops', isAdmin: true }))).body as {
+      items: Array<Record<string, unknown>>;
+    };
+    expect(admin.items[0]).toHaveProperty('rateBreakdown');
+    expect(admin.items[0]).toHaveProperty('orderId', 'order_shape');
+  });
+
   it('GET commissions 分页：limit/offset 生效且有上限保护', async () => {
     const s = setup();
     await seedCommission(s, 'order_pg1');
@@ -197,12 +217,90 @@ describe('commission REST 端点', () => {
     expect(body.pendingCommissions).toBe(2000); // AUTO_APPROVED → APPROVED 仍属待结算
     expect(body.paidThisMonth).toBe(0);
 
-    // 打款后：待结算清零，本月已发放入账
+    // 锁定待打款后：待结算清零，但「本月已打款」要等打款成功(资金到账)才计入
     await s.engine.markCommissionPaid(id);
-    const paid = await handleBillingRequest(s.config, req({ path: 'referrals/referrer/stats', userId: 'referrer' }));
-    const paidBody = paid.body as Record<string, number>;
-    expect(paidBody.pendingCommissions).toBe(0);
-    expect(paidBody.paidThisMonth).toBe(2000);
-    expect(paidBody.totalEarnings).toBe(2000);
+    const locked = await handleBillingRequest(s.config, req({ path: 'referrals/referrer/stats', userId: 'referrer' }));
+    const lockedBody = locked.body as Record<string, number>;
+    expect(lockedBody.pendingCommissions).toBe(0);
+    expect(lockedBody.paidThisMonth).toBe(0);
+    expect(lockedBody.totalEarnings).toBe(2000);
+  });
+
+  it('stats.paidThisMonth 取自打款成功(SUCCEEDED)的 Payout', async () => {
+    const s = setup();
+    await seedCommission(s, 'order_st2');
+    const { payout } = await s.payouts.createPayout({ referrerUserId: 'referrer' });
+    const stats = async () =>
+      (await handleBillingRequest(s.config, req({ path: 'referrals/referrer/stats', userId: 'referrer' }))).body as Record<string, number>;
+
+    expect((await stats()).paidThisMonth).toBe(0); // PROCESSING
+    await s.payouts.applyProviderStatus(payout!.id, 'SUCCEEDED');
+    expect((await stats()).paidThisMonth).toBe(2000);
+  });
+
+  it('POST admin/payouts/:id/status：只有 MANUAL 通道允许人工标记；Stripe Connect / PayPal 以通道回执为准', async () => {
+    const manual = setup();
+    await seedCommission(manual, 'order_m1');
+    const { payout } = await manual.payouts.createPayout({ referrerUserId: 'referrer' });
+    const mark = (s: ReturnType<typeof setup>, id: string, body: unknown, isAdmin = true) =>
+      handleBillingRequest(s.config, req({ method: 'POST', path: `admin/payouts/${id}/status`, jsonBody: body, userId: 'ops', isAdmin }));
+
+    expect((await mark(manual, payout!.id, { status: 'SUCCEEDED' }, false)).status).toBe(403);
+    expect((await mark(manual, payout!.id, { status: 'bogus' })).status).toBe(400);
+    expect((await mark(manual, payout!.id, { status: 'SUCCEEDED' })).status).toBe(200);
+    expect((await mark(manual, payout!.id, { status: 'FAILED' })).status).toBe(409); // 终态后乱序回调被状态机拒绝
+
+    const connect: PayoutProvider = {
+      name: 'STRIPE_CONNECT',
+      isRecipientReady: async () => ({ ready: true }),
+      createPayout: async () => ({ providerTransactionId: 'tr_1', status: 'PROCESSING' as PayoutStatus }),
+      getPayoutStatus: async () => 'PROCESSING' as PayoutStatus,
+      handleProviderEvent: async () => null,
+      listTransactions: async () => [],
+    };
+    const auto = setup({ provider: connect });
+    await seedCommission(auto, 'order_c1');
+    const created = await auto.payouts.createPayout({ referrerUserId: 'referrer' });
+    const denied = await mark(auto, created.payout!.id, { status: 'SUCCEEDED' });
+    expect(denied.status).toBe(409);
+    expect(denied.body).toMatchObject({ error: 'manual_status_not_allowed' });
+    expect((await auto.storage.getPayout(created.payout!.id))?.status).toBe('PROCESSING'); // 没被改
+  });
+
+  it('POST payouts/paypal-webhook：仅 PayPal 通道启用；缺 raw body 500；验签失败 400；验签通过按事件回滚佣金', async () => {
+    const calls: Array<{ headers: Record<string, string | undefined>; rawBody: string }> = [];
+    let verified = false;
+    const paypalLike: PayoutProvider = {
+      name: 'PAYPAL',
+      isRecipientReady: async () => ({ ready: true }),
+      createPayout: async () => ({ providerTransactionId: 'batch_1', status: 'PROCESSING' as PayoutStatus }),
+      getPayoutStatus: async () => 'PROCESSING' as PayoutStatus,
+      handleProviderEvent: async (raw) => {
+        calls.push(raw as never);
+        if (!verified) throw new Error('PayPal webhook 验签失败');
+        return { payoutId: payoutIdOf.value, status: 'FAILED' as PayoutStatus };
+      },
+      listTransactions: async () => [],
+    };
+    const payoutIdOf = { value: '' };
+    const s = setup({ provider: paypalLike });
+    const c1 = await seedCommission(s, 'order_pp1');
+    const { payout } = await s.payouts.createPayout({ referrerUserId: 'referrer' });
+    payoutIdOf.value = payout!.id;
+    const hook = (extra: Partial<BillingHttpRequest> = {}) =>
+      handleBillingRequest(s.config, req({ method: 'POST', path: 'payouts/paypal-webhook', headers: { 'paypal-transmission-sig': 'sig' }, ...extra }));
+
+    expect((await hook()).status).toBe(500); // 适配器没传 raw body
+    expect((await hook({ rawBody: '{"event_type":"X"}' })).status).toBe(400); // 验签失败
+    expect(calls[0]).toEqual({ headers: { 'paypal-transmission-sig': 'sig' }, rawBody: '{"event_type":"X"}' });
+    expect(s.storage.getCommission(c1)?.status).toBe('PAID'); // 未验签的事件不会改任何状态
+
+    verified = true;
+    expect((await hook({ rawBody: '{"event_type":"PAYMENT.PAYOUTS-ITEM.FAILED"}' })).status).toBe(200);
+    expect(s.storage.getCommission(c1)?.status).toBe('APPROVED'); // 验签通过 → FAILED 回滚
+
+    // 非 PayPal 通道:端点不存在
+    const other = setup();
+    expect((await handleBillingRequest(other.config, req({ method: 'POST', path: 'payouts/paypal-webhook', rawBody: '{}' }))).status).toBe(404);
   });
 });

@@ -25,6 +25,9 @@ model BillingSubscription {
   @@map("billing_subscriptions")
 }
 
+// 一次性购买。amountTotal 为最小货币单位（USD 美分 / CNY 分）。
+// purchasedAt 是 daily 有效期起点；creditsTotal/creditsUsed 是额度包的原子扣减账本；
+// paymentIntentId 供退款 / 争议事件回查并撤销权益。
 model BillingPurchase {
   stripeSessionId String   @id @map("stripe_session_id")
   userId          String   @map("user_id")
@@ -32,21 +35,32 @@ model BillingPurchase {
   amountTotal     Int      @map("amount_total")
   currency        String
   purchasedAt     DateTime @default(now()) @map("purchased_at")
+  metadata        Json     @default("{}")
+  status          String   @default("paid") // paid / refunded / disputed
+  paymentIntentId String?  @map("payment_intent_id")
+  quantity        Int      @default(1)
+  creditsTotal    Int      @default(0) @map("credits_total")
+  creditsUsed     Int      @default(0) @map("credits_used")
 
   @@index([userId])
+  @@index([paymentIntentId])
   @@map("billing_purchases")
 }
 
+// webhook 幂等表：两阶段（processing → processed），处理失败会删除认领以便 Stripe 重试重新进入；
+// processing 超过 webhookLeaseSeconds 仍未完成的事件允许被重新认领。佣金阶段使用 `<event.id>#commission`。
 model BillingEvent {
-  stripeEventId String   @id @map("stripe_event_id")
+  stripeEventId String    @id @map("stripe_event_id")
   type          String
-  processedAt   DateTime @default(now()) @map("processed_at")
+  status        String    @default("processed") // processing / processed
+  claimedAt     DateTime? @map("claimed_at")
+  processedAt   DateTime  @default(now()) @map("processed_at")
 
   @@map("billing_events")
 }
 
 // ══════════════════════════════════════════════════════
-// 佣金模块(可选:未启用 commission 时无需以下 4 个模型)
+// 佣金模块(可选:未启用 commission 时无需以下 8 个模型；模型名与产品已有模型冲突时请改名并保留 @@map)
 // 适配 prismaCommissionStorage,详见 docs/COMMISSION-SYSTEM-SPEC.md 4.1
 // ══════════════════════════════════════════════════════
 

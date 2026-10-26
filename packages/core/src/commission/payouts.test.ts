@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { CommissionEngine } from './engine.js';
 import { enqueueCommissionJob, processCommissionJobs } from './jobs.js';
 import { ManualPayoutProvider, PayoutService } from './payouts.js';
@@ -84,7 +84,8 @@ describe('PayoutService（打款腿）', () => {
       name: 'STRIPE_CONNECT',
       isRecipientReady: async () => ({ ready: true }),
       createPayout: async () => {
-        throw new Error('connect boom');
+        // 通道明确拒绝(4xx):钱没动,可以安全回滚
+        throw Object.assign(new Error('connect boom'), { statusCode: 400 });
       },
       getPayoutStatus: async () => 'FAILED' as PayoutStatus,
       handleProviderEvent: async () => null,
@@ -159,6 +160,100 @@ describe('PayoutService（打款腿）', () => {
     expect(result.created).toBe(true);
     expect(result.payout!.commissionIds).toEqual([c1]); // 只结算 c1
     expect(result.payout!.amount).toBe(2000);
+  });
+});
+
+describe('PayoutService: 状态流转并发保护与恢复', () => {
+  it('applyProviderStatus:条件更新被并发抢先(返回 false)→ 不回滚佣金、不通知,返回 false', async () => {
+    const s = setup();
+    const c1 = await seedApprovedCommission(s, 'order_1');
+    const { payout } = await s.payouts.createPayout({ referrerUserId: 'referrer' });
+    const realUpdate = s.storage.updatePayoutStatus.bind(s.storage);
+    s.storage.updatePayoutStatus = vi.fn(async () => false); // 另一个回调已把状态推进了
+
+    expect(await s.payouts.applyProviderStatus(payout!.id, 'FAILED')).toBe(false);
+    expect(s.storage.getCommission(c1)!.status).toBe('PAID'); // 佣金没有被回滚
+    s.storage.updatePayoutStatus = realUpdate;
+  });
+
+  it('applyProviderStatus 把「当前允许流转到目标状态」的集合作为条件传给存储层', async () => {
+    const s = setup();
+    await seedApprovedCommission(s, 'order_1');
+    const { payout } = await s.payouts.createPayout({ referrerUserId: 'referrer' });
+    const spy = vi.spyOn(s.storage, 'updatePayoutStatus');
+    await s.payouts.applyProviderStatus(payout!.id, 'SUCCEEDED');
+    expect(spy.mock.calls[0]![2]!.sort()).toEqual(['CREATED', 'PROCESSING', 'UNCLAIMED']);
+  });
+
+  describe('resumeCreatedPayouts(进程在「锁定佣金」之后、「提交通道」之前崩溃)', () => {
+    /** 手工造一条卡在 CREATED 的打款,佣金已被锁定为 PAID */
+    async function stuck(s: ReturnType<typeof setup>, ageMs: number, provider: 'MANUAL' | 'STRIPE_CONNECT' = 'MANUAL') {
+      const commissionId = await seedApprovedCommission(s, `order_${ageMs}_${provider}`);
+      await s.engine.markCommissionPaid(commissionId);
+      const row = {
+        id: `po_stuck_${ageMs}_${provider}`, referrerUserId: 'referrer', commissionIds: [commissionId], amount: 2000, currency: 'USD', feeAmount: 0,
+        provider, providerTransactionId: null, idempotencyKey: `po_stuck_${ageMs}_${provider}`, status: 'CREATED' as const,
+        failureReason: null, createdAt: new Date(Date.now() - ageMs), processedAt: null, settledAt: null,
+      };
+      await s.storage.insertPayout(row);
+      return { row, commissionId };
+    }
+    const MIN = 60_000;
+
+    it('超过 olderThanMs 的 CREATED 打款用同一个 payoutId(通道幂等键)重提并更新状态', async () => {
+      const createPayout = vi.fn(async (input: { payoutId: string }) => ({ providerTransactionId: `manual_${input.payoutId}`, status: 'PROCESSING' as PayoutStatus }));
+      const provider: PayoutProvider = { ...new ManualPayoutProvider(), name: 'MANUAL', createPayout } as never;
+      const s = setup(provider);
+      const { row } = await stuck(s, 10 * MIN);
+
+      const report = await s.payouts.resumeCreatedPayouts();
+      expect(report).toEqual({ resumed: [row.id], failed: [], needsManualReview: [] });
+      expect(createPayout).toHaveBeenCalledWith({ payoutId: row.id, referrerUserId: 'referrer', amount: 2000, currency: 'USD' });
+      expect(await s.storage.getPayout(row.id)).toMatchObject({ status: 'PROCESSING', providerTransactionId: `manual_${row.id}` });
+
+      // 已被推进,不会重复处理
+      expect(await s.payouts.resumeCreatedPayouts()).toEqual({ resumed: [], failed: [], needsManualReview: [] });
+    });
+
+    it('太新(< olderThanMs,可能正在提交)跳过;太旧(> maxAgeMs,超出通道幂等窗口)不自动重提,列入人工核对', async () => {
+      const createPayout = vi.fn(async () => ({ providerTransactionId: 'x', status: 'PROCESSING' as PayoutStatus }));
+      const provider: PayoutProvider = { ...new ManualPayoutProvider(), name: 'MANUAL', createPayout } as never;
+      const s = setup(provider);
+      const fresh = await stuck(s, 1 * MIN);
+      const old = await stuck(s, 21 * 3600_000);
+
+      const report = await s.payouts.resumeCreatedPayouts();
+      expect(report.resumed).toEqual([]);
+      expect(report.needsManualReview).toEqual([old.row.id]);
+      expect(createPayout).not.toHaveBeenCalled();
+      expect((await s.storage.getPayout(fresh.row.id))?.status).toBe('CREATED');
+    });
+
+    it('只处理本通道的打款;通道返回 SUCCEEDED 时落 settledAt 并通知;通道异常计入 failed 且不改状态', async () => {
+      const createPayout = vi
+        .fn()
+        .mockResolvedValueOnce({ providerTransactionId: 'tr_ok', status: 'SUCCEEDED' })
+        .mockRejectedValueOnce(new Error('connect boom'));
+      const provider: PayoutProvider = {
+        name: 'STRIPE_CONNECT', isRecipientReady: async () => ({ ready: true }), createPayout,
+        getPayoutStatus: async () => 'PROCESSING' as PayoutStatus, handleProviderEvent: async () => null, listTransactions: async () => [],
+      };
+      const s = setup(provider);
+      const other = await stuck(s, 10 * MIN, 'MANUAL'); // 别的通道的,跳过
+      const ok = await stuck(s, 11 * MIN, 'STRIPE_CONNECT');
+      const bad = await stuck(s, 12 * MIN, 'STRIPE_CONNECT');
+      const publish = vi.spyOn(s.engine, 'publishPayoutSucceeded');
+
+      const report = await s.payouts.resumeCreatedPayouts();
+      // listPayouts 按 createdAt 倒序:最新的(ok,11 分钟)先处理
+      expect(report.resumed).toEqual([ok.row.id]);
+      expect(report.failed).toEqual([bad.row.id]);
+      expect(await s.storage.getPayout(ok.row.id)).toMatchObject({ status: 'SUCCEEDED', providerTransactionId: 'tr_ok' });
+      expect((await s.storage.getPayout(ok.row.id))?.settledAt).toBeInstanceOf(Date);
+      expect(publish).toHaveBeenCalledWith([ok.commissionId]);
+      expect((await s.storage.getPayout(bad.row.id))?.status).toBe('CREATED');
+      expect((await s.storage.getPayout(other.row.id))?.status).toBe('CREATED');
+    });
   });
 });
 

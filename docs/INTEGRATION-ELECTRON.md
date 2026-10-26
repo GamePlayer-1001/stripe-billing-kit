@@ -1,341 +1,192 @@
 # Electron 接入指南
 
-> 本文档说明如何在 Electron 桌面应用中接入 Stripe 支付。核心挑战：Stripe Checkout 是网页，需要打开系统浏览器跳转，并通过自定义协议（如 `myapp://success`）回调。
+> 核心挑战:Stripe Checkout 是网页,需要用系统浏览器打开;支付完成后要把用户送回桌面应用。
+> **Stripe 只接受 https 的回跳地址**,不能直接填 `myapp://…`。所以路径是:
+> Stripe → **你网站上的 https 中转页** → 中转页里 `location.href = 'myapp://success?session_id=…'` → 系统拉起桌面应用 → 主进程收到深链。
 
 ## 架构概览
 
 ```
-┌─────────────────────────────────────────────────────────────┐
-│ Electron 主进程                                              │
-│ ┌─────────────────────────────────────────────────────────┐ │
-│ │ initElectronBilling()                                   │ │
-│ │ - 注册自定义协议（myapp://）                             │ │
-│ │ - 拦截回调 URL（success/cancel）                         │ │
-│ │ - 触发回调处理器（onCheckoutSuccess/onCheckoutCancel）  │ │
-│ └─────────────────────────────────────────────────────────┘ │
-│                              ↕                               │
-│ ┌─────────────────────────────────────────────────────────┐ │
-│ │ IPC 暴露给渲染进程                                        │ │
-│ │ - billing:checkout(planKey) → openCheckout()            │ │
-│ │ - billing:portal() → openPortal()                       │ │
-│ └─────────────────────────────────────────────────────────┘ │
-└─────────────────────────────────────────────────────────────┘
-                              ↕
-┌─────────────────────────────────────────────────────────────┐
-│ 渲染进程（前端）                                             │
-│ - 调用 window.electron.billing.checkout('pro_monthly')    │
-│ - 系统浏览器打开 Stripe Checkout                           │
-│ - 用户完成支付 → 浏览器跳转 myapp://success?session_id=xx │
-│ - 主进程拦截 → 回调 → 渲染进程刷新权益                     │
-└─────────────────────────────────────────────────────────────┘
-                              ↕
-┌─────────────────────────────────────────────────────────────┐
-│ 后端 API（可选：本地 Express 或云端）                        │
-│ - POST /api/billing/checkout → 创建 Stripe session        │
-│ - POST /api/billing/webhook → 同步订阅状态到本地 DB        │
-│ - GET /api/billing/me → 查询当前用户权益                   │
-└─────────────────────────────────────────────────────────────┘
+┌───────────────────────────────────────────────────────────────┐
+│ Electron 主进程                                                │
+│  initElectronBilling()  注册 myapp:// 深链,接收 success/cancel │
+│  openCheckout()/openPortal()  调后端 API → shell.openExternal  │
+│  syncCheckout(sessionId)      收到深链后让后端兜底同步          │
+└───────────────┬───────────────────────────────┬───────────────┘
+                │ IPC                           │ HTTPS(带认证头/Cookie)
+┌───────────────▼─────────────┐   ┌─────────────▼───────────────┐
+│ 渲染进程:定价页 / 权益展示    │   │ 云端后端(@billing-kit/next |express)│
+└─────────────────────────────┘   │  checkout / portal / sync / me / webhook │
+                                  └───────────────────────────────┘
+        用户:系统浏览器 → Stripe 支付 → https 中转页 → myapp:// → 桌面应用
 ```
 
 ## 1. 安装
 
 ```bash
-pnpm add @billing-kit/electron @billing-kit/core
-# 后端适配器根据架构选择（本地 Express 或云端 Next.js）
+pnpm add @billing-kit/electron        # 桌面端(不依赖 core / stripe)
+# 后端(云端)另行安装 @billing-kit/core + @billing-kit/next 或 @billing-kit/express
 ```
 
-## 2. 主进程初始化（main.ts / main.js）
+## 2. 云端后端
+
+- 后端必须部署在云端(Vercel / Railway / Fly.io …)。**不要把 Stripe 密钥打进桌面应用**(asar 可被解包);桌面应用本地也收不到线上 webhook,权益会不同步。
+- 认证:主进程的 `fetch` 不带浏览器 Cookie,后端的 `resolveUser` 需要能识别桌面端请求(推荐 `Authorization: Bearer <token>`)。
+- 允许 https 中转页的来源:该中转页 origin 若不是后端 `urls.checkoutSuccess` 同源,需加入白名单:
 
 ```ts
-import { app, BrowserWindow, ipcMain } from 'electron';
-import {
-  initElectronBilling,
-  openCheckout,
-  openPortal,
-  type ElectronBillingConfig,
-} from '@billing-kit/electron';
+// billing.config.ts
+urls: {
+  checkoutSuccess: `${APP_URL}/billing/success?session_id={CHECKOUT_SESSION_ID}`,
+  checkoutCancel: `${APP_URL}/pricing`,
+  portalReturn: `${APP_URL}/account`,
+  allowedRedirectOrigins: ['https://app.example.com'], // 中转页所在 origin(同源时可省略)
+},
+```
 
-const billingConfig: ElectronBillingConfig = {
-  protocolScheme: 'myapp',                          // 自定义协议名
-  apiBasePath: 'http://localhost:3000/api/billing', // 后端 API 地址（本地或云端）
-  onCheckoutSuccess: async (sessionId) => {
-    console.log('[billing] 支付成功:', sessionId);
-    // 通知渲染进程刷新权益
-    mainWindow?.webContents.send('billing:success', sessionId);
-  },
-  onCheckoutCancel: async () => {
-    console.log('[billing] 用户取消支付');
-    mainWindow?.webContents.send('billing:cancel');
-  },
-};
+## 3. 中转页(你的网站,一个静态页面即可)
 
+```html
+<!-- https://app.example.com/billing/desktop-return -->
+<script>
+  const q = new URLSearchParams(location.search);
+  const sessionId = q.get('session_id');
+  // cancel 回跳页同理,跳 myapp://cancel
+  location.href = sessionId ? `myapp://success?session_id=${encodeURIComponent(sessionId)}` : 'myapp://cancel';
+</script>
+<p>支付已完成,正在返回应用…(若没有自动跳转,请手动切回应用)</p>
+```
+
+## 4. 主进程
+
+```ts
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { app, BrowserWindow, ipcMain, session } from 'electron';
+import { initElectronBilling, openCheckout, openPortal, syncCheckout, type ElectronBillingConfig } from '@billing-kit/electron';
+
+// @billing-kit/electron 是 ESM 包，主进程也按 ESM 写：没有全局 __dirname
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 let mainWindow: BrowserWindow | null = null;
 
+const billingConfig: ElectronBillingConfig = {
+  protocolScheme: 'myapp',
+  apiBasePath: 'https://api.example.com/api/billing',
+  successUrl: 'https://app.example.com/billing/desktop-return?session_id={CHECKOUT_SESSION_ID}',
+  cancelUrl: 'https://app.example.com/billing/desktop-return',
+  // 二选一:Bearer token…
+  getAuthHeaders: () => ({ Authorization: `Bearer ${getAccessToken()}` }),
+  // …或沿用应用窗口里的登录 Cookie:
+  // fetch: (url, init) => session.defaultSession.fetch(url, init),
+  onCheckoutSuccess: async (sessionId) => {
+    // 深链是不可信输入:先让后端核对并同步这笔会话(后端校验它属于当前用户),再通知渲染进程刷新权益
+    await syncCheckout(billingConfig, sessionId);
+    mainWindow?.webContents.send('billing:success', sessionId);
+  },
+  onCheckoutCancel: () => mainWindow?.webContents.send('billing:cancel'),
+};
+
+// ⚠️ 在顶层、app.whenReady() 之前调用:
+//    macOS 的 open-url 事件、Windows/Linux 冷启动时 argv 里的深链都可能早于 ready 到达。
+initElectronBilling(billingConfig);
+
 app.whenReady().then(() => {
-  // ⚠️ 必须在创建任何窗口前调用
-  initElectronBilling(billingConfig);
-
   mainWindow = new BrowserWindow({
-    width: 1200,
-    height: 800,
-    webPreferences: {
-      preload: path.join(__dirname, 'preload.js'),
-      contextIsolation: true,
-      nodeIntegration: false,
-    },
+    webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false },
   });
-
   mainWindow.loadFile('index.html');
 
-  // 暴露 IPC 给渲染进程
-  ipcMain.handle('billing:checkout', async (_event, planKey: string, quantity?: number) => {
-    await openCheckout(billingConfig, { planKey, quantity, mainWindow: mainWindow! });
-  });
-
-  ipcMain.handle('billing:portal', async () => {
-    await openPortal(billingConfig);
-  });
-});
-
-// macOS 保持激活
-app.on('activate', () => {
-  if (BrowserWindow.getAllWindows().length === 0) {
-    mainWindow = new BrowserWindow({ /* ... */ });
-  }
-});
-
-app.on('window-all-closed', () => {
-  if (process.platform !== 'darwin') app.quit();
+  ipcMain.handle('billing:checkout', (_e, planKey: string, quantity?: number, amount?: number) =>
+    openCheckout(billingConfig, { planKey, quantity, amount, mainWindow: mainWindow! }),
+  );
+  ipcMain.handle('billing:portal', () => openPortal(billingConfig));
 });
 ```
 
-## 3. Preload 脚本（preload.ts）
+> 注意不要使用 `protocol.registerSchemesAsPrivileged`——它用于应用内部加载资源的自定义协议,必须在 `ready` 之前调用,与 OS 级深链无关。
+
+安全措施(内置):
+- 深链里的 `session_id` 只放行形如 `cs_…` 的值;
+- `shell.openExternal` 只打开 `checkout.stripe.com` / `billing.stripe.com` 的 https 地址(`allowedExternalHosts` 可调整);
+- 单实例锁:Windows/Linux 第二个实例会把深链转交给第一个实例。
+
+## 5. Preload 与渲染进程
 
 ```ts
+// preload.ts
 import { contextBridge, ipcRenderer } from 'electron';
-
 contextBridge.exposeInMainWorld('electron', {
   billing: {
-    checkout: (planKey: string, quantity?: number) =>
-      ipcRenderer.invoke('billing:checkout', planKey, quantity),
+    checkout: (planKey: string, quantity?: number, amount?: number) => ipcRenderer.invoke('billing:checkout', planKey, quantity, amount),
     portal: () => ipcRenderer.invoke('billing:portal'),
-    onSuccess: (callback: (sessionId: string) => void) =>
-      ipcRenderer.on('billing:success', (_event, sessionId) => callback(sessionId)),
-    onCancel: (callback: () => void) =>
-      ipcRenderer.on('billing:cancel', callback),
+    onSuccess: (cb: (sessionId: string) => void) => ipcRenderer.on('billing:success', (_e, id) => cb(id)),
+    onCancel: (cb: () => void) => ipcRenderer.on('billing:cancel', () => cb()),
   },
 });
 ```
 
-## 4. 渲染进程（前端）- 定价页
+渲染进程里定价页的数据直接来自后端 `GET /catalog`,金额用 `Intl.NumberFormat(undefined, { style: 'currency', currency }).format(unitAmount / 100)`(USD / CNY 均为 2 位小数)。支付成功后刷新 `GET /me` 展示权益。
 
-```tsx
-// 纯 JS/TS（无框架）
-const pricingContainer = document.getElementById('pricing');
+## 6. 自定义协议注册
 
-async function loadPlans() {
-  const res = await fetch('http://localhost:3000/api/billing/catalog');
-  const data = await res.json();
-  
-  pricingContainer.innerHTML = data.plans.map((plan) => `
-    <div class="plan-card">
-      <h3>${plan.product.name}</h3>
-      <p class="price">${formatMoney(plan.price.unitAmount, plan.price.currency)}</p>
-      <button onclick="checkout('${plan.key}')">
-        ${plan.type === 'subscription' ? '订阅' : '购买'}
-      </button>
-    </div>
-  `).join('');
-}
-
-async function checkout(planKey: string) {
-  await window.electron.billing.checkout(planKey);
-}
-
-// 监听支付成功回调
-window.electron.billing.onSuccess((sessionId) => {
-  console.log('支付成功:', sessionId);
-  // 刷新权益状态
-  loadBillingStatus();
-});
-
-window.electron.billing.onCancel(() => {
-  console.log('支付已取消');
-});
-
-loadPlans();
-```
-
-### 或使用 React（渲染进程）
-
-```tsx
-import { useEffect, useState } from 'react';
-
-export function Pricing() {
-  const [plans, setPlans] = useState([]);
-
-  useEffect(() => {
-    fetch('http://localhost:3000/api/billing/catalog')
-      .then(res => res.json())
-      .then(data => setPlans(data.plans));
-
-    // 监听支付成功
-    window.electron.billing.onSuccess((sessionId) => {
-      console.log('支付成功:', sessionId);
-      // 刷新权益或跳转到账户页
-    });
-  }, []);
-
-  const handleCheckout = async (planKey: string) => {
-    await window.electron.billing.checkout(planKey);
-  };
-
-  return (
-    <div className="grid grid-cols-3 gap-6">
-      {plans.map((plan) => (
-        <div key={plan.key} className="plan-card">
-          <h3>{plan.product.name}</h3>
-          <button onClick={() => handleCheckout(plan.key)}>
-            {plan.type === 'subscription' ? '订阅' : '购买'}
-          </button>
-        </div>
-      ))}
-    </div>
-  );
-}
-```
-
-## 5. 配置自定义协议（重要）
-
-### macOS (Info.plist)
-```xml
-<key>CFBundleURLTypes</key>
-<array>
-  <dict>
-    <key>CFBundleURLName</key>
-    <string>MyApp Protocol</string>
-    <key>CFBundleURLSchemes</key>
-    <array>
-      <string>myapp</string>
-    </array>
-  </dict>
-</array>
-```
-
-### Windows (package.json)
+### macOS(electron-builder `package.json`)
 ```json
-{
-  "build": {
-    "protocols": [
-      {
-        "name": "myapp-protocol",
-        "schemes": ["myapp"]
-      }
-    ]
-  }
-}
+{ "build": { "mac": { "extendInfo": { "CFBundleURLTypes": [{ "CFBundleURLName": "MyApp", "CFBundleURLSchemes": ["myapp"] }] } } } }
 ```
 
-### Linux (electron-builder)
+### Windows / Linux
 ```json
-{
-  "build": {
-    "linux": {
-      "desktop": {
-        "MimeType": "x-scheme-handler/myapp"
-      }
-    }
-  }
-}
+{ "build": { "protocols": [{ "name": "myapp-protocol", "schemes": ["myapp"] }], "linux": { "desktop": { "MimeType": "x-scheme-handler/myapp" } } } }
 ```
-
-## 6. 后端选择（两种架构）
-
-### 方案 A：本地 Express 服务（应用内嵌）
-```ts
-// main.ts 中启动 Express
-import express from 'express';
-import { createExpressBillingRouter } from '@billing-kit/express';
-import { billingConfig } from './billing.config';
-
-const app = express();
-app.use('/api/billing', createExpressBillingRouter(billingConfig, {
-  resolveUser: async () => 'local-user', // 桌面应用单用户
-}));
-
-app.listen(3000, () => {
-  console.log('[billing] API 已启动: http://localhost:3000');
-});
-```
-
-### 方案 B：云端 API（推荐生产环境）
-- 后端部署在云端（Vercel / Railway / Fly.io）
-- `apiBasePath` 指向云端地址：`https://api.yourapp.com/billing`
-- 优势：Webhook 稳定、不依赖用户本地网络、支持多设备同步
+开发模式(`process.defaultApp`)下 `initElectronBilling` 会用 `process.execPath` 注册;打包后用打包产物注册。
 
 ## 7. 常见问题
 
-### Q1: 点击支付按钮后没反应？
-- 检查主进程日志，确认 `openCheckout()` 被调用
-- 确认 `apiBasePath` 可访问（ping 一下）
-- 确认 Stripe API key 正确（后端日志）
+**点击支付没反应?** 看主进程日志:`openCheckout` 抛错信息里带后端返回的 `message`(未登录 401、`already_subscribed` 409、`trial_used` 409、重定向来源不在白名单 400 …)。
 
-### Q2: 浏览器打开支付页后，完成支付没回调？
-- 检查自定义协议是否注册成功（macOS: `defaults read ~/Library/Preferences/com.apple.LaunchServices/com.apple.launchservices.secure.plist`）
-- 检查 `billing.config.ts` 中 `checkoutSuccess` URL 是否为 `myapp://success?session_id={CHECKOUT_SESSION_ID}`
-- Windows/Linux: 重启应用生效
+**支付完成后没回到应用?**
+1. 确认 `successUrl` 的 origin 在后端白名单内(否则 checkout 阶段就返回 400);
+2. 中转页是否真的执行了 `location.href = 'myapp://…'`(浏览器可能弹出「是否打开应用」的确认);
+3. 协议是否注册成功(macOS 需打包后测试,开发模式下不稳定)。
 
-### Q3: 如何本地测试 Webhook？
+**本地测试 webhook?**
 ```bash
-# 在开发机启动 Stripe CLI 转发
 stripe listen --forward-to http://localhost:3000/api/billing/webhook
-
-# 触发测试事件
 stripe trigger checkout.session.completed
 ```
 
-### Q4: 如何区分开发环境和生产环境？
-```ts
-const billingConfig: ElectronBillingConfig = {
-  protocolScheme: 'myapp',
-  apiBasePath: process.env.NODE_ENV === 'production'
-    ? 'https://api.yourapp.com/billing'
-    : 'http://localhost:3000/api/billing',
-  // ...
-};
-```
+**开发 / 生产环境切换?** 用环境变量决定 `apiBasePath` / `successUrl`。
 
-## 8. 安全注意事项
+## 安全注意事项
 
-1. **Secret Key 不能打包进渲染进程**：只放在主进程或云端后端
-2. **本地 Express 端口**：监听 `127.0.0.1`，不要 `0.0.0.0`（防外部访问）
-3. **Webhook 验签**：云端后端必须验签（套件已内置）
+1. Stripe 密钥只放云端后端,不进桌面应用。
+2. 权益以后端 `GET /me` 为准;深链回调只是触发「同步 + 刷新」,不要仅凭深链授予权益。
+3. Webhook 验签由后端套件内置完成。
 
 ## API 参考
 
 ### `initElectronBilling(config)`
-主进程初始化，必须在 `app.whenReady()` 后、创建窗口前调用。
+主进程初始化(`app.whenReady()` 之前调用)。
 
-参数:
 ```ts
 interface ElectronBillingConfig {
-  protocolScheme: string;          // 自定义协议名（如 'myapp'）
-  apiBasePath: string;              // 后端 API 地址
+  protocolScheme: string;                 // 自定义协议名,如 'myapp'
+  apiBasePath: string;                    // 后端 API 基础地址(必填)
+  successUrl?: string;                    // https 中转页(含 {CHECKOUT_SESSION_ID})
+  cancelUrl?: string;
+  getAuthHeaders?: () => Record<string, string> | Promise<Record<string, string>>;
+  fetch?: (url: string, init?: RequestInit) => Promise<Response>;   // 例:session.defaultSession.fetch
+  allowedExternalHosts?: string[];        // 默认 checkout.stripe.com / billing.stripe.com
   onCheckoutSuccess?: (sessionId: string) => void | Promise<void>;
   onCheckoutCancel?: () => void | Promise<void>;
 }
 ```
 
-### `openCheckout(config, options)`
-打开系统浏览器完成支付。
-
-```ts
-interface ElectronCheckoutOptions {
-  planKey: string;
-  quantity?: number;
-  mainWindow?: BrowserWindow;  // 用于恢复焦点
-}
-```
+### `openCheckout(config, { planKey, quantity?, amount?, mainWindow? })`
+创建 Checkout 会话并用系统浏览器打开。`quantity` 仅额度包 / 日通行证;`amount` 仅 `credit_variable`(最小货币单位)。
 
 ### `openPortal(config)`
-打开 Stripe Customer Portal（管理订阅/付款方式）。
+打开 Stripe Customer Portal。
+
+### `syncCheckout(config, sessionId)`
+让后端兜底同步该 Checkout 会话(服务端校验会话属于当前用户,幂等)。

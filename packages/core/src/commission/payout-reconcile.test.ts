@@ -92,6 +92,42 @@ describe('reconcilePayouts', () => {
     expect(ghost?.providerTransactionId).toBe('tx_ghost');
   });
 
+  it('币种不一致算差异;币种大小写不敏感(内部 USD / 通道 usd 视为一致)', async () => {
+    const storage = new InMemoryCommissionStorage();
+    const upper = makePayout({ currency: 'USD' });
+    const wrongCcy = makePayout({ currency: 'CNY' });
+    await storage.insertPayout(upper);
+    await storage.insertPayout(wrongCcy);
+    const report = await reconcilePayouts({
+      storage,
+      provider: makeProvider([tx(upper.providerTransactionId!), tx(wrongCcy.providerTransactionId!, { currency: 'usd' })]),
+      ...RANGE,
+    });
+    expect(report.matched).toBe(1);
+    expect(report.mismatches.map((m) => [m.kind, m.payoutId])).toEqual([['AMOUNT_MISMATCH', wrongCcy.id]]);
+  });
+
+  it('通道实现 lookupTransactions(如 PayPal)时按流水号精确查询,且不会产生「通道有、内部无」误报', async () => {
+    const storage = new InMemoryCommissionStorage();
+    const p1 = makePayout({});
+    const p2 = makePayout({ status: 'PROCESSING' });
+    await storage.insertPayout(p1);
+    await storage.insertPayout(p2);
+
+    const queried: string[][] = [];
+    const lookupProvider: PayoutProvider = {
+      ...makeProvider([tx('tx_unrelated')]), // listTransactions 不应被用到
+      lookupTransactions: async (ids) => {
+        queried.push(ids);
+        return [tx(p1.providerTransactionId!), tx(p2.providerTransactionId!)]; // p2 通道侧已 SUCCEEDED
+      },
+    };
+    const report = await reconcilePayouts({ storage, provider: lookupProvider, ...RANGE });
+    expect(queried[0]!.sort()).toEqual([p1.providerTransactionId!, p2.providerTransactionId!].sort());
+    expect(report.matched).toBe(1);
+    expect(report.mismatches.map((m) => m.kind)).toEqual(['STATUS_MISMATCH']);
+  });
+
   it('未提交通道的记录（无 providerTransactionId）计入 pendingSubmission 不算差异', async () => {
     const storage = new InMemoryCommissionStorage();
     await storage.insertPayout(makePayout({ providerTransactionId: null, status: 'CREATED' }));

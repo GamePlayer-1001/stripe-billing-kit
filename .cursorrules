@@ -16,21 +16,22 @@ You are working on **stripe-billing-kit** — a framework-agnostic, plug-and-pla
 - `packages/adapter-next/` — Next.js App Router adapter
 - `packages/adapter-express/` — Express adapter
 - `packages/react/` — React components + hooks
-- `packages/vue/` — Vue 3 components + composables
+- `packages/vue/` — Vue 3 composables (no built-in components)
 - `packages/electron/` — Electron desktop integration
 - `docs/` — All integration guides. READ THESE FIRST.
 - `templates/` — Config templates and DB schemas
 
 ### Coding Rules
-1. **Never hardcode price IDs** — always use `lookup_key` via `getCatalog()`, or reference `plan.ref.priceId` from config
+1. **Never hardcode price IDs** — reference plans by `plan.ref.lookupKey` (or `plan.ref.priceId`) in `billing.config.ts`; read prices through `getCatalog(config)`
 2. **Never accept priceId from frontend** — frontend sends `planKey` only; server resolves to priceId
 3. **Webhook signature must be verified** — use `stripe.webhooks.constructEvent()` with raw body
-4. **Deduplicate webhooks by event.id** — check `billing_events` table before processing
+4. **Deduplicate webhooks by event.id with a two-phase claim** — `claimEvent` → `completeEvent`; on failure `releaseEvent` so Stripe's retry can re-enter (see `packages/core/src/webhook.ts`)
 5. **`syncStripeToDb()` is the only source of truth** — never write subscription state directly; always call sync
-6. **`BillingConfig` drives all SDK calls** — create context with `createBillingContext(config)`
-7. **All 7 plan types are implemented** — see `packages/core/src/checkout.ts` for switch cases
+6. **`BillingConfig` drives all SDK calls** — public functions take the `BillingConfig` (not a context)
+7. **All 9 plan types are implemented** — see `packages/core/src/checkout.ts` for switch cases
+8. **Keys**: secret key may be `sk_` or restricted `rk_`; publishable key is optional. **Currencies**: USD / CNY only, amounts in minor units.
 
-### 8 Supported Plan Types
+### 9 Supported Plan Types
 - `subscription` — recurring monthly/yearly
 - `daily` — single-day pass (non-recurring)
 - `credit_package` — one-time credit bundle
@@ -38,28 +39,29 @@ You are working on **stripe-billing-kit** — a framework-agnostic, plug-and-pla
 - `trial_then_subscribe` — trial with card, auto-converts
 - `trial_no_convert` — trial without card, expires
 - `one_time` — lifetime/one-time purchase
-- `first_trial` — one-time trial (subscribe once, won't show again after purchase)
+- `credit_variable` — user-chosen top-up amount (USD / CNY)
+- `first_trial` — one-time trial per user, auto-converts to `trialConvertsTo`
 
 ### Key API Patterns
 ```ts
-// 1. Create billing context (singleton per config)
-const ctx = createBillingContext(billingConfig);
+// 1. Create checkout session (supports all 9 plan types)
+const { url } = await createCheckoutSession(billingConfig, { userId, planKey });
 
-// 2. Create checkout session (supports all 7 plan types)
-const { url } = await createCheckoutSession(ctx, { userId, planKey });
+// 2. Handle webhooks (adapters call this for you)
+const result = await handleWebhookRequest(billingConfig, rawBody, signature);
 
-// 3. Handle webhooks
-const event = await handleWebhook(ctx, rawBody, signature);
+// 3. Check entitlements
+const allowed = await hasAccess(billingConfig, userId, 'feature-name');
 
-// 4. Check entitlements
-const { hasAccess, features } = await checkEntitlement(ctx, userId, 'feature-name');
+// 4. Report metered usage
+await reportUsage(billingConfig, { userId, planKey, value: 5, identifier: requestId });
 
-// 5. Report metered usage
-await reportUsage(ctx, { userId, planKey, quantity: 5 });
+// 5. Credits (atomic)
+await consumeUserCredit(billingConfig, userId, 1);
 ```
 
 ### Stripe SDK Version
-Always use stripe-node `^17.x`. Verify API shapes at https://stripe.com/docs/api
+Always use stripe-node `^22` (see packages/core/package.json). Verify API shapes at https://stripe.com/docs/api
 
 ### Testing Cards
 - Success: `4242 4242 4242 4242`

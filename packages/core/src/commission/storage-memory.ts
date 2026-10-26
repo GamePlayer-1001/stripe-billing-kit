@@ -10,6 +10,7 @@ import type {
   CommissionStatus,
   CommissionStorage,
   ConfigVersionRow,
+  GrantStatus,
   PayoutRow,
   PayoutStatus,
   QueueStatus,
@@ -140,6 +141,12 @@ export class InMemoryCommissionStorage implements CommissionStorage {
       .slice(offset, offset + limit)
       .map((c) => ({ ...c }));
   }
+  async setCommissionGrantStatus(commissionId: string, from: GrantStatus[], to: GrantStatus): Promise<boolean> {
+    const c = this.commissions.get(commissionId);
+    if (!c || !from.includes(c.grantStatus)) return false;
+    c.grantStatus = to;
+    return true;
+  }
   async markCommissionsRefunded(orderId: string): Promise<number> {
     let count = 0;
     for (const c of this.commissions.values()) {
@@ -230,13 +237,18 @@ export class InMemoryCommissionStorage implements CommissionStorage {
     }
   }
   async replaceRules(programId: string, rules: CommissionRuleRow[]): Promise<void> {
-    this.rules = this.rules.filter((r) => r.programId !== programId).concat(rules.map((r) => ({ ...r })));
+    // 与 pg / prisma 一致:快照里的规则整体生效，不在快照里的规则停用(不删，保留历史)
+    const ids = new Set(rules.map((r) => r.id));
+    this.rules = this.rules
+      .filter((r) => !(r.programId === programId && ids.has(r.id)))
+      .map((r) => (r.programId === programId ? { ...r, isActive: false } : r))
+      .concat(rules.map((r) => ({ ...r })));
   }
 
   // ── 数据统计 ──
   async getReferralStats(referrerUserId: string, opts?: { monthStart?: Date }): Promise<ReferralStatsRow> {
     const now = new Date();
-    const monthStart = opts?.monthStart ?? new Date(now.getFullYear(), now.getMonth(), 1);
+    const monthStart = opts?.monthStart ?? new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
     const code = await this.getReferralCodeByUserId(referrerUserId);
     let activeRelationships = 0;
     for (const rel of this.relationships.values()) {
@@ -252,7 +264,11 @@ export class InMemoryCommissionStorage implements CommissionStorage {
         pendingCents += c.amount;
       } else if (c.status === 'PAID') {
         totalEarningsCents += c.amount;
-        if (c.createdAt >= monthStart) paidThisMonthCents += c.amount;
+      }
+    }
+    for (const p of this.payouts.values()) {
+      if (p.referrerUserId === referrerUserId && p.status === 'SUCCEEDED' && p.settledAt && p.settledAt >= monthStart) {
+        paidThisMonthCents += p.amount;
       }
     }
     return {
@@ -285,14 +301,17 @@ export class InMemoryCommissionStorage implements CommissionStorage {
       processedAt?: Date;
       settledAt?: Date;
     },
-  ): Promise<void> {
+    expectedFrom?: PayoutStatus[],
+  ): Promise<boolean> {
     const row = this.payouts.get(payoutId);
-    if (!row) return;
+    if (!row) return false;
+    if (expectedFrom && !expectedFrom.includes(row.status)) return false;
     row.status = patch.status;
     if (patch.providerTransactionId != null) row.providerTransactionId = patch.providerTransactionId;
     if (patch.failureReason != null) row.failureReason = patch.failureReason;
     if (patch.processedAt) row.processedAt = patch.processedAt;
     if (patch.settledAt) row.settledAt = patch.settledAt;
+    return true;
   }
   async listPayouts(opts?: {
     referrerUserId?: string;

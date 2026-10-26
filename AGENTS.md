@@ -19,7 +19,7 @@ npx skills add https://docs.stripe.com
 - AI 按内置文档**半天内完成前后端接入**
 - 价格与套餐由 Stripe 数据驱动，**改价永不发版**
 
-## 支持的 8 种计费模式
+## 支持的 9 种计费模式
 
 | PlanType | 说明 |
 |----------|------|
@@ -30,14 +30,15 @@ npx skills add https://docs.stripe.com
 | `trial_then_subscribe` | 试用期须绑卡，到期自动转包月 |
 | `trial_no_convert` | 试用期无需绑卡，到期即止 |
 | `one_time` | 买断 / 终身 |
-| `first_trial` | 单次试用套餐（只能订阅一次，订阅后不再显示） |
+| `credit_variable` | 可变价格额度包（用户自选金额，仅 USD / CNY） |
+| `first_trial` | 单次试用套餐（每用户仅一次，结束自动转 trialConvertsTo 套餐） |
 
 ## 接入检查清单
 
 1. 读 `docs/CHECKLIST.md` — 向所有者索取密钥清单
 2. `cp templates/billing.config.template.ts billing.config.ts` 并填入密钥
 3. `cp templates/env.template .env.local` 并填入环境变量
-4. 按数据库类型执行 `templates/schema/` 下对应 SQL
+4. 建表：Postgres 执行 `templates/schema/billing.sql`；MySQL/SQLite 等经 Prisma 合并 `billing.prisma`（见 `docs/DATABASE_SETUP.md`）
 5. 挂路由：Next.js → `packages/adapter-next/`，Express → `packages/adapter-express/`
 6. 放前端组件：React → `packages/react/`，Vue 3 → `packages/vue/`
 7. `stripe listen --forward-to localhost:3000/api/billing/webhook` 启动 webhook 转发
@@ -47,9 +48,11 @@ npx skills add https://docs.stripe.com
 ## 核心编码规则
 
 ```
-Always use stripe-node SDK (npm: stripe), version ^17.x
-Never hardcode price IDs — use lookup_key via getCatalog()
-Webhook handler must verify signature + deduplicate by event.id
+Always use stripe-node SDK (npm: stripe), this repo pins ^22 (see packages/core/package.json)
+Never hardcode price IDs — reference plans by lookup_key (plan.ref) and let the kit resolve them; the catalog is exposed via getCatalog(config)
+Webhook handler must verify signature + two-phase dedupe by event.id (claim → complete, release on failure so Stripe retries)
+Secret key may be a restricted key (rk_); publishable key is optional; supported currencies: USD / CNY (minor units)
+Hooks are at-least-once — make them idempotent (key on sessionId)
 syncStripeToDb() is the single source of truth for DB state
 BillingConfig drives all SDK calls (packages/core/src/config.ts)
 planKey is the only thing frontend passes; server resolves to priceId

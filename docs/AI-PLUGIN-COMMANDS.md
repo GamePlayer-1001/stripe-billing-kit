@@ -52,7 +52,7 @@ codex plugin add stripe@openai-curated
 ```
 You are working on a Stripe billing integration project.
 Official docs base: https://stripe.com/docs
-Always use stripe-node SDK (npm: stripe). Current recommended version: ^17.x
+Always use stripe-node SDK (npm: stripe). This repo pins ^22 (see packages/core/package.json).
 Always verify API shapes at https://stripe.com/docs/api before implementing.
 
 Key patterns in this project:
@@ -84,18 +84,18 @@ AI 助手接手后，按以下顺序操作：
 
 3. **建数据库**（5 分钟）
    ```
-   # 选一种方言执行 SQL（见 docs/DATABASE_SETUP.md）
-   templates/schema/postgres.sql
-   templates/schema/mysql.sql
-   templates/schema/sqlite.sql
-   # 或直接用 Prisma schema:
-   templates/schema/prisma.schema
+   # Postgres 直连:执行 SQL（详见 docs/DATABASE_SETUP.md）
+   templates/schema/billing.sql
+   # MySQL / SQLite / 其它:把 Prisma schema 合并进项目后 migrate
+   templates/schema/billing.prisma
+   # MySQL 等价 DDL(参考):templates/schema/mysql.sql
+   # 从 0.2.x 升级:templates/schema/migrations/0.3.0-*.sql
    ```
 
 4. **挂路由**（按框架选一）
    - Next.js App Router → `packages/adapter-next/`
    - Express → `packages/adapter-express/`
-   - 其他框架 → 参考 `docs/ARCHITECTURE.md` HTTP 契约手写 5 个端点
+   - 其他框架 → 参考 `docs/ARCHITECTURE.md` HTTP 契约手写标准端点
 
 5. **放前端组件**
    - React → `packages/react/`
@@ -107,22 +107,24 @@ AI 助手接手后，按以下顺序操作：
    ```bash
    stripe listen --forward-to localhost:3000/api/billing/webhook
    # 用测试卡 4242 4242 4242 4242 跑一遍完整购买流程
-   pnpm test  # 23 个单测全绿
+   pnpm test  # 全部单测通过
    ```
 
 ---
 
 ## 五、支持的计费模式速查
 
-| 模式 | 配置字段 | 文档 |
+| 模式 | `PlanDef.type`(及关键字段) | 文档 |
 |------|----------|------|
-| 自动包月 | `type: 'recurring'`, `interval: 'month'` | `docs/INTEGRATION.md` |
-| 自动包年 | `type: 'recurring'`, `interval: 'year'` | `docs/INTEGRATION.md` |
-| 日付通行证（单日非自动） | `type: 'one_time'`, `dailyPass: true` | `docs/ADVANCED-BILLING.md` |
-| 额度套餐包 | `type: 'one_time'`, `credits: N` | `docs/ADVANCED-BILLING.md` |
-| 按量实时计费 | `type: 'metered'` | `docs/ADVANCED-BILLING.md` |
-| 试用→自动转包月 | `trialDays: N`, `trialEnd: 'auto_renew'` | `docs/ADVANCED-BILLING.md` |
-| 试用→不付款自动取消 | `trialDays: N`, `trialEnd: 'cancel'` | `docs/ADVANCED-BILLING.md` |
+| 自动包月 / 包年 | `subscription`(周期由 Stripe Price 的 interval 决定) | `docs/INTEGRATION.md` |
+| 买断 / 终身 | `one_time` | `docs/INTEGRATION.md` |
+| 日付通行证（单日非自动） | `daily`(购买 `quantity` 天) | `docs/ADVANCED-BILLING.md` |
+| 额度套餐包 | `credit_package` + `creditAmount: N` | `docs/ADVANCED-BILLING.md` |
+| 可变价格额度包 | `credit_variable` + `variableProductId`(用户自选金额) | `docs/ADVANCED-BILLING.md` |
+| 按量实时计费 | `metered` + `meterEventName` | `docs/ADVANCED-BILLING.md` |
+| 试用→自动转包月 | `trial_then_subscribe` + `trialDays: N` | `docs/ADVANCED-BILLING.md` |
+| 试用→到期取消 | `trial_no_convert` + `trialDays: N` | `docs/ADVANCED-BILLING.md` |
+| 单次试用套餐（每用户一次，转正为另一套餐） | `first_trial` + `trialDays` + `trialConvertsTo` | `docs/ADVANCED-BILLING.md` |
 
 ---
 

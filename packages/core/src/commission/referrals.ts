@@ -6,6 +6,7 @@
  */
 import { randomBytes, randomUUID } from 'node:crypto';
 import type { BillingLogger } from '../config.js';
+import { evaluateAutoReview, type AutoReviewInput, type AutoReviewRules } from './audit.js';
 import type { ReferralEventBus } from './stream-events.js';
 import type {
   CommissionStorage,
@@ -42,6 +43,16 @@ export interface ReferralServiceOptions {
   maxCollisionRetries?: number;
   /** 实时事件总线（6.3 SSE）；配置后绑定成功推送 referral.registered */
   events?: ReferralEventBus;
+  /**
+   * Level 1 自动化审核(7.1)接入:绑定推荐关系时对推荐人做风控判定。
+   * - 命中阻断规则(一次性邮箱 / 邮箱未验证 / 注册冷却期内)→ 不绑定(bound=false, reason=BLOCKED_BY_REVIEW),注册照常完成;
+   * - 命中标记规则(邀请数暴增 / 同设备集群)→ 绑定但在关系上打风险标记,该关系产生的佣金一律走人工审核。
+   * resolveProfile 由产品侧提供推荐人的邮箱 / 注册时间 / 当日邀请数 / 同设备账户数。
+   */
+  autoReview?: {
+    rules: AutoReviewRules;
+    resolveProfile(referrerUserId: string): Promise<AutoReviewInput> | AutoReviewInput;
+  };
 }
 
 export interface ValidateCodeResult {
@@ -53,7 +64,9 @@ export interface ValidateCodeResult {
 export interface BindResult {
   bound: boolean;
   relationshipId?: string;
-  reason?: 'INVALID_CODE' | 'SELF_REFERRAL' | 'ALREADY_BOUND';
+  reason?: 'INVALID_CODE' | 'SELF_REFERRAL' | 'ALREADY_BOUND' | 'BLOCKED_BY_REVIEW';
+  /** BLOCKED_BY_REVIEW 时命中的风险因子 */
+  riskFactors?: string[];
 }
 
 export class ReferralService {
@@ -62,6 +75,7 @@ export class ReferralService {
   private logger?: BillingLogger;
   private maxCollisionRetries: number;
   private events?: ReferralEventBus;
+  private autoReview?: ReferralServiceOptions['autoReview'];
 
   constructor(opts: ReferralServiceOptions) {
     this.storage = opts.storage;
@@ -69,6 +83,23 @@ export class ReferralService {
     this.logger = opts.logger;
     this.maxCollisionRetries = opts.maxCollisionRetries ?? 5;
     this.events = opts.events;
+    this.autoReview = opts.autoReview;
+  }
+
+  /** Level 1 审核:返回 null=放行无标记;{blocked} / {flag} */
+  private async reviewReferrer(
+    referrerUserId: string,
+  ): Promise<{ blocked: string[] } | { flag: Record<string, unknown> } | null> {
+    if (!this.autoReview) return null;
+    const profile = await this.autoReview.resolveProfile(referrerUserId);
+    const result = evaluateAutoReview(this.autoReview.rules, profile);
+    if (!result.allowed) return { blocked: result.riskFactors };
+    if (result.flagged) {
+      return {
+        flag: { flagged: true, riskScore: result.riskScore, riskFactors: result.riskFactors, trigger: result.trigger },
+      };
+    }
+    return null;
   }
 
   buildInviteLink(code: string): string | null {
@@ -76,16 +107,15 @@ export class ReferralService {
     return this.inviteLinkTemplate.replace('{CODE}', code);
   }
 
-  /** 获取或创建用户专属邀请码（幂等） */
+  /** 获取或创建用户专属邀请码（幂等；并发首次调用时唯一约束冲突会回读已存在的码） */
   async getOrCreateCode(userId: string): Promise<ReferralCodeRow> {
     const existing = await this.storage.getReferralCodeByUserId(userId);
     if (existing) return existing;
 
-    let lastError: unknown;
     for (let attempt = 0; attempt < this.maxCollisionRetries; attempt++) {
       const code = generateCode();
       const clash = await this.storage.getReferralCodeByCode(code);
-      if (clash) continue; // 碰撞，重试
+      if (clash) continue; // 码碰撞，重试
       const row: ReferralCodeRow = {
         id: randomUUID(),
         code,
@@ -95,10 +125,17 @@ export class ReferralService {
         convertedCount: 0,
         createdAt: new Date(),
       };
-      await this.storage.insertReferralCode(row);
-      return row;
+      try {
+        await this.storage.insertReferralCode(row);
+        return row;
+      } catch (err) {
+        // 并发:同一用户同时首次生成,另一请求已写入(user_id 唯一约束)→ 回读即可
+        const raced = await this.storage.getReferralCodeByUserId(userId);
+        if (raced) return raced;
+        throw err;
+      }
     }
-    throw lastError ?? new Error('commission: 邀请码生成失败（连续碰撞）');
+    throw new Error('commission: 邀请码生成失败（连续碰撞）');
   }
 
   /**
@@ -141,6 +178,16 @@ export class ReferralService {
     const existing = await this.storage.getActiveReferrer(refereeUserId);
     if (existing) return { bound: false, reason: 'ALREADY_BOUND' };
 
+    const review = await this.reviewReferrer(validation.referrerUserId);
+    if (review && 'blocked' in review) {
+      this.logger?.info('commission.referral.bind_blocked', {
+        refereeUserId,
+        referrerUserId: validation.referrerUserId,
+        riskFactors: review.blocked,
+      });
+      return { bound: false, reason: 'BLOCKED_BY_REVIEW', riskFactors: review.blocked };
+    }
+
     const relationshipId = randomUUID();
     const row: ReferralRelationshipRow = {
       id: relationshipId,
@@ -150,7 +197,7 @@ export class ReferralService {
       status: 'PENDING',
       createdAt: new Date(),
       activatedAt: null,
-      metadata,
+      metadata: review && 'flag' in review ? { ...metadata, ...review.flag } : metadata,
     };
     await this.storage.insertRelationship(row);
     await this.storage.incrementCodeStats(row.originalCode, 'totalInvites');
@@ -178,10 +225,16 @@ export class ReferralService {
     }
 
     const existing = await this.storage.getActiveReferrer(refereeUserId);
+    if (existing && existing.referrerUserId === validation.referrerUserId) {
+      return { bound: false, reason: 'ALREADY_BOUND' };
+    }
+
+    // 先审核新推荐人,再过期旧关系:被拦截时不能让用户白白丢掉原有推荐关系
+    const review = await this.reviewReferrer(validation.referrerUserId);
+    if (review && 'blocked' in review) {
+      return { bound: false, reason: 'BLOCKED_BY_REVIEW', riskFactors: review.blocked };
+    }
     if (existing) {
-      if (existing.referrerUserId === validation.referrerUserId) {
-        return { bound: false, reason: 'ALREADY_BOUND' };
-      }
       await this.storage.setRelationshipStatus(existing.id, 'EXPIRED');
     }
 
@@ -194,7 +247,11 @@ export class ReferralService {
       status: 'PENDING',
       createdAt: new Date(),
       activatedAt: null,
-      metadata: { ...metadata, changedFrom: existing?.referrerUserId ?? null },
+      metadata: {
+        ...metadata,
+        ...(review && 'flag' in review ? review.flag : {}),
+        changedFrom: existing?.referrerUserId ?? null,
+      },
     };
     await this.storage.insertRelationship(row);
     await this.storage.incrementCodeStats(row.originalCode, 'totalInvites');

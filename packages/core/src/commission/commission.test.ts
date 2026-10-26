@@ -405,7 +405,11 @@ describe('engine', () => {
       currency: 'USD',
     });
     expect(grant).toHaveBeenCalledWith(
-      expect.objectContaining({ productRef: 'vip_month', quantity: 1 }),
+      expect.objectContaining({
+        productRef: 'vip_month',
+        quantity: 1,
+        idempotencyKey: `${storage.allCommissions()[0]!.id}:vip_month`,
+      }),
     );
     expect(result.tiers[0]?.grantStatus).toBe('GRANTED');
     expect(result.tiers[0]?.amount).toBe(0); // 纯产品组件无现金
@@ -447,10 +451,13 @@ describe('engine', () => {
 // ── 触发场景归一 ──
 
 describe('resolveTriggerScope', () => {
-  it('checkout：一次性/订阅首付 → FIRST_PAYMENT', () => {
+  it('checkout：只有 payment 模式(一次性/额度包/日付)→ FIRST_PAYMENT；订阅类首付改由 invoice.paid 处理', () => {
     expect(resolveTriggerScope('one_time', 'checkout')).toBe('FIRST_PAYMENT');
-    expect(resolveTriggerScope('subscription', 'checkout')).toBe('FIRST_PAYMENT');
     expect(resolveTriggerScope('credit_package', 'checkout')).toBe('FIRST_PAYMENT');
+    expect(resolveTriggerScope('credit_variable', 'checkout')).toBe('FIRST_PAYMENT');
+    expect(resolveTriggerScope('daily', 'checkout')).toBe('FIRST_PAYMENT');
+    // 订阅首付的订单 ID 统一为 Invoice ID(退款才能对上号),所以 checkout 阶段不计
+    expect(resolveTriggerScope('subscription', 'checkout')).toBeNull();
   });
 
   it('checkout：试用类/按量 → 不计佣', () => {
@@ -460,11 +467,21 @@ describe('resolveTriggerScope', () => {
     expect(resolveTriggerScope('metered', 'checkout')).toBeNull();
   });
 
-  it('invoice：metered → USAGE_INVOICE；续期/proration → RECURRING；首期 → 不计佣', () => {
+  it('invoice：metered → USAGE_INVOICE；首期 → FIRST_PAYMENT；续期/proration → RECURRING', () => {
     expect(resolveTriggerScope('metered', 'invoice', 'subscription_cycle')).toBe('USAGE_INVOICE');
+    expect(resolveTriggerScope('subscription', 'invoice', 'subscription_create')).toBe('FIRST_PAYMENT');
     expect(resolveTriggerScope('subscription', 'invoice', 'subscription_cycle')).toBe('RECURRING_PAYMENT');
     expect(resolveTriggerScope('subscription', 'invoice', 'subscription_update')).toBe('RECURRING_PAYMENT');
-    expect(resolveTriggerScope('subscription', 'invoice', 'subscription_create')).toBeNull();
+  });
+
+  it('invoice：按账期序号判定 —— 试用转正后的第一笔实付(subscription_cycle,序号 1)是 FIRST_PAYMENT', () => {
+    expect(resolveTriggerScope('trial_then_subscribe', 'invoice', 'subscription_cycle', 1)).toBe('FIRST_PAYMENT');
+    expect(resolveTriggerScope('first_trial', 'invoice', 'subscription_cycle', 1)).toBe('FIRST_PAYMENT');
+    expect(resolveTriggerScope('subscription', 'invoice', 'subscription_cycle', 2)).toBe('RECURRING_PAYMENT');
+    // proration 账单即使序号落在 1 也不算首付
+    expect(resolveTriggerScope('subscription', 'invoice', 'subscription_update', 1)).toBe('RECURRING_PAYMENT');
+    // 一次性套餐不会出现在订阅账单上
+    expect(resolveTriggerScope('one_time', 'invoice', 'subscription_cycle', 1)).toBeNull();
   });
 });
 

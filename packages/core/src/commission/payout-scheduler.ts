@@ -19,11 +19,11 @@ export interface ScheduledPayoutOptions {
   minPayoutThresholdCents?: number;
   /** 是否遵守冻结期（validUntil <= now 才结算），默认 true */
   respectHoldPeriod?: boolean;
-  /** 扫描窗口天数（默认 365，覆盖历史滞留佣金） */
+  /** 扫描窗口天数（默认不限：从最早一笔佣金扫起，避免历史滞留的未达门槛佣金被永远排除在结算之外） */
   scanWindowDays?: number;
   /** 扫描分页大小（默认 200） */
   pageSize?: number;
-  /** 单轮最多发起的打款笔数（默认 20，防一轮内大批量提交通道） */
+  /** 单轮最多发起的打款笔数（默认不限；通道有限流 / 想平滑放款时再设） */
   maxPayoutsPerRun?: number;
   now?: Date;
   logger?: BillingLogger;
@@ -66,27 +66,29 @@ export async function runScheduledPayouts(opts: ScheduledPayoutOptions): Promise
     storage,
     minPayoutThresholdCents = 5000,
     respectHoldPeriod = true,
-    scanWindowDays = 365,
+    scanWindowDays,
     pageSize = 200,
-    maxPayoutsPerRun = 20,
+    maxPayoutsPerRun = Number.POSITIVE_INFINITY,
     logger,
   } = opts;
   const now = opts.now ?? new Date();
   const startedAt = Date.now();
-  const windowStart = new Date(now.getTime() - scanWindowDays * 24 * 60 * 60 * 1000);
+  const windowStart = scanWindowDays === undefined ? new Date(0) : new Date(now.getTime() - scanWindowDays * 24 * 60 * 60 * 1000);
 
   // 1. 扫描窗口内 APPROVED 佣金
   const approved: CommissionRow[] = [];
   let scanned = 0;
-  for (let offset = 0; ; offset += pageSize) {
+  // 按实际取回的条数推进 offset、取空才结束:存储层可能把单页上限压得比 pageSize 小
+  for (let offset = 0, pages = 0; pages < 100_000; pages += 1) {
     const page = await storage.listCommissionsSince(windowStart, { limit: pageSize, offset });
+    if (page.length === 0) break;
+    offset += page.length;
     scanned += page.filter((c) => c.status === 'APPROVED').length;
     approved.push(
       ...page.filter(
         (c) => c.status === 'APPROVED' && (!respectHoldPeriod || c.validUntil.getTime() <= now.getTime()),
       ),
     );
-    if (page.length < pageSize) break;
   }
 
   // 2. 按 推荐人 × 币种 分组
@@ -114,11 +116,22 @@ export async function runScheduledPayouts(opts: ScheduledPayoutOptions): Promise
       continue;
     }
 
-    const result = await payouts.createPayout({
-      referrerUserId: group.referrerUserId,
-      commissionIds: group.rows.map((c) => c.id),
-      now,
-    });
+    // 一个推荐人出问题(收款账户已删除、通道抖动…)不能挡住队列里排在后面的人
+    let result: Awaited<ReturnType<PayoutService['createPayout']>>;
+    try {
+      result = await payouts.createPayout({
+        referrerUserId: group.referrerUserId,
+        commissionIds: group.rows.map((c) => c.id),
+        now,
+      });
+    } catch (err) {
+      logger?.error?.('commission.scheduled_payouts.group_failed', {
+        referrerUserId: group.referrerUserId,
+        error: String(err),
+      });
+      skipped.push({ ...base, reason: 'PROVIDER_ERROR' });
+      continue;
+    }
     if (result.created && result.payout) {
       created.push(result.payout);
     } else {

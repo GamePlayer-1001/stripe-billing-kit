@@ -1,16 +1,21 @@
 /**
  * reconcile.ts
- * 对账兜底(FR-17):全量比对 Stripe 与本地订阅状态,修复 webhook 丢失导致的漂移。
+ * 对账兜底(FR-17):全量比对 Stripe 与本地状态,修复 webhook 丢失导致的漂移。
  *
- * 原理:遍历 billing_customers 全表,对每个 stripeCustomerId 调 syncStripeToDb()
- * (单一状态写入口,幂等)。Stripe 是唯一事实源,所以"对账"即"重新同步"。
+ * 1. 订阅:遍历 billing_customers 全表,对每个 stripeCustomerId 调 syncStripeToDb()
+ *    (单一状态写入口,幂等)。Stripe 是唯一事实源,所以"对账"即"重新同步"。
+ * 2. 一次性购买:订阅可由 customer 维度重建,但买断 / 额度包 / 日通行证只存在于 Checkout Session 里,
+ *    所以额外扫描最近 N 天已完成的 Checkout Session,补录缺失的购买(幂等),并对「新补录」的购买补发
+ *    onCheckoutCompleted 钩子(钩子语义为 at-least-once,须幂等)。
  *
  * 用法(产品侧挂 cron,如每天凌晨一次):
  *   const report = await reconcile(config);
- *   // { customers: 120, synced: 119, failed: 1, durationMs: 8321 }
+ *   // { customers: 120, synced: 119, failed: 1, sessionsScanned: 40, purchasesRecovered: 1, durationMs: 8321 }
  */
 import type { BillingContext } from './config.js';
 import { BillingError } from './errors.js';
+import { deliverCheckoutCompletedHook, recordPurchaseFromSession } from './purchases.js';
+import { listAll } from './paging.js';
 import { syncStripeToDb } from './sync.js';
 
 export interface ReconcileOptions {
@@ -20,6 +25,12 @@ export interface ReconcileOptions {
   delayMs?: number;
   /** 每同步完一个 customer 回调一次(可挂进度上报) */
   onProgress?: (done: number, failed: number) => void;
+  /** 回扫最近多少天的 Checkout Session 补录一次性购买,默认 3(Stripe webhook 最长重试窗口);0 = 不扫 */
+  recentSessionDays?: number;
+  /** 只处理创建时间早于「现在 - N 分钟」的会话,避免与正在到达的 webhook 竞争,默认 30 */
+  sessionMinAgeMinutes?: number;
+  /** 补录购买后是否补发 onCheckoutCompleted 钩子,默认 true */
+  replayHooks?: boolean;
 }
 
 export interface ReconcileReport {
@@ -29,6 +40,10 @@ export interface ReconcileReport {
   synced: number;
   /** 失败数(单个失败不中断全局,详情看日志) */
   failed: number;
+  /** 回扫的已完成 Checkout Session 数 */
+  sessionsScanned: number;
+  /** 补录的一次性购买数(webhook 丢失被找回的) */
+  purchasesRecovered: number;
   durationMs: number;
 }
 
@@ -80,7 +95,66 @@ export async function reconcile(ctx: BillingContext, options?: ReconcileOptions)
     if (page.length < pageSize) break;
   }
 
-  const report: ReconcileReport = { customers, synced, failed, durationMs: Date.now() - startedAt };
+  const sessions = await reconcileRecentSessions(ctx, options);
+
+  const report: ReconcileReport = {
+    customers,
+    synced,
+    failed,
+    sessionsScanned: sessions.scanned,
+    purchasesRecovered: sessions.recovered,
+    durationMs: Date.now() - startedAt,
+  };
   ctx.logger.info('billing.reconcile.done', { ...report });
   return report;
+}
+
+async function reconcileRecentSessions(
+  ctx: BillingContext,
+  options?: ReconcileOptions,
+): Promise<{ scanned: number; recovered: number }> {
+  const days = options?.recentSessionDays ?? 3;
+  if (days <= 0) return { scanned: 0, recovered: 0 };
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const gte = nowSec - days * 24 * 3600;
+  const lte = nowSec - (options?.sessionMinAgeMinutes ?? 30) * 60;
+  const replayHooks = options?.replayHooks ?? true;
+
+  let scanned = 0;
+  let recovered = 0;
+  try {
+    const sessions = await listAll(
+      (startingAfter) =>
+        ctx.stripe.checkout.sessions.list({
+          created: { gte, lte },
+          status: 'complete',
+          limit: 100,
+          ...(startingAfter ? { starting_after: startingAfter } : {}),
+        }),
+      5000,
+    );
+    for (const session of sessions) {
+      scanned += 1;
+      if (session.mode !== 'payment') continue;
+      try {
+        const result = await recordPurchaseFromSession(ctx, session);
+        if (!result) continue;
+        if (result.recorded) {
+          recovered += 1;
+          ctx.logger.warn('billing.reconcile.purchase_recovered', { sessionId: session.id });
+        }
+        // 钩子按会话只投递一次:即使购买行已被成功回跳页(sync)补录、webhook 却丢了,这里也会补发
+        if (replayHooks && (await deliverCheckoutCompletedHook(ctx, session))) {
+          ctx.logger.warn('billing.reconcile.hook_replayed', { sessionId: session.id });
+        }
+      } catch (err) {
+        ctx.logger.error('billing.reconcile.session_failed', { sessionId: session.id, err: String(err) });
+      }
+    }
+  } catch (err) {
+    // 例如 Restricted Key 没有 Checkout Sessions 读权限:订阅对账不应因此失败
+    ctx.logger.error('billing.reconcile.sessions_list_failed', { err: String(err) });
+  }
+  return { scanned, recovered };
 }

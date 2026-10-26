@@ -1,4 +1,5 @@
 export type {
+  PlanType,
   Catalog,
   CatalogPlan,
   CatalogPrice,
@@ -11,12 +12,13 @@ export type {
   ReferralClientEvent,
 } from './types.js';
 
-export { provideBillingConfig, useBillingConfig } from './client.js';
+export { provideBillingConfig, useBillingConfig, BillingApiError } from './client.js';
 export type { BillingClientConfig } from './client.js';
 
 export {
   usePlans,
   useCheckout,
+  useCheckoutSync,
   useBillingStatus,
   usePortal,
   useReferrals,
@@ -25,6 +27,8 @@ export {
 export type {
   UsePlansResult,
   UseCheckoutResult,
+  CheckoutExtra,
+  CheckoutSyncState,
   UseBillingStatusResult,
   UsePortalResult,
   UseReferralsResult,

@@ -45,9 +45,6 @@ importers:
 
   packages/electron:
     dependencies:
-      '@billing-kit/core':
-        specifier: workspace:*
-        version: link:../core
       electron:
         specifier: '>=28.0.0'
         version: 43.0.0
@@ -69,10 +66,6 @@ importers:
         version: 19.2.7
 
   packages/vue:
-    dependencies:
-      '@billing-kit/core':
-        specifier: workspace:*
-        version: link:../core
     devDependencies:
       typescript:
         specifier: ^5.3.3

@@ -73,7 +73,7 @@ export type PlatformFeeHandlingMode = 'CONSUMED_BY_PLATFORM' | 'PASSED_TO_CUSTOM
 export type RelationshipStatus = 'PENDING' | 'ACTIVE' | 'EXPIRED' | 'TERMINATED';
 export type CommissionStatus = 'PENDING' | 'APPROVED' | 'PAID' | 'REFUNDED' | 'REJECTED' | 'EXPIRED';
 export type ReviewStatus = 'AUTO_APPROVED' | 'MANUAL_REVIEW' | 'FLAGGED' | 'REJECTED';
-export type GrantStatus = 'NOT_APPLICABLE' | 'PENDING_GRANT' | 'GRANTED' | 'GRANT_FAILED';
+export type GrantStatus = 'NOT_APPLICABLE' | 'PENDING_GRANT' | 'GRANTED' | 'GRANT_FAILED' | 'REVOKED';
 
 // ──────────────────────────────────────────────────────
 // 持久化行结构（对应 4.1 Prisma 模型）
@@ -231,6 +231,12 @@ export interface PayoutProvider {
 
   /** 对账：拉取通道侧指定时段流水，供双向对账任务比对内部 Payout 表 */
   listTransactions(from: Date, to: Date): Promise<ProviderTransaction[]>;
+
+  /**
+   * 可选:按通道流水号精确查询(通道没有「按时段列流水且 ID 与打款时一致」的接口时实现,如 PayPal)。
+   * 实现后对账改用它取代 listTransactions —— 此时无法发现「通道有、内部无」的手工打款。
+   */
+  lookupTransactions?(providerTransactionIds: string[]): Promise<ProviderTransaction[]>;
 }
 
 // ──────────────────────────────────────────────────────
@@ -285,7 +291,10 @@ export interface CommissionStorage {
   insertCommission(row: CommissionRow): Promise<boolean>;
   /** 按 ID 查单条佣金（审批/打款事件推送取金额用）；不存在返回 null */
   getCommissionById(commissionId: string): Promise<CommissionRow | null>;
-  /** 推荐人本月转化数（REFERRER_MONTHLY_CONVERSIONS 驱动变量用） */
+  /**
+   * 推荐人本月已完成的转化数(REFERRER_MONTHLY_CONVERSIONS 驱动变量用)。
+   * 口径:本月内被激活(首付成功)的推荐关系数,不含正在计算的这一单;续费 / 多级佣金行 / 已退款行都不重复计数。
+   */
   countMonthlyConversions(referrerUserId: string, monthStart: Date): Promise<number>;
   /** 按订单查全部佣金记录（clawback 时区分可回转/已打款） */
   listCommissionsByOrder(orderId: string): Promise<CommissionRow[]>;
@@ -316,6 +325,11 @@ export interface CommissionStorage {
     from: CommissionStatus[],
     to: CommissionStatus,
   ): Promise<boolean>;
+  /**
+   * 产品奖励发放状态的条件流转(同样的乐观并发:当前状态在 from 内才更新)。
+   * 审批通过后发放 → GRANTED / GRANT_FAILED;退款追回 → REVOKED。
+   */
+  setCommissionGrantStatus(commissionId: string, from: GrantStatus[], to: GrantStatus): Promise<boolean>;
 
   // 审核队列（7.1 Level 2 人工审核）
   /** 幂等插入审核队列（commissionId 唯一，重复入队返回 false） */
@@ -352,7 +366,7 @@ export interface CommissionStorage {
   // 数据统计（P2 聚合查询）
   /**
    * 推荐人统计聚合，供 GET /referrals/:userId/stats。
-   * paidThisMonthCents 以佣金 createdAt 落在本月近似（精确打款时间待 Payout 腿 processedAt）。
+   * paidThisMonthCents 取自 Payout 表:本月 settledAt 的 SUCCEEDED 打款合计。
    */
   getReferralStats(referrerUserId: string, opts?: { monthStart?: Date }): Promise<ReferralStatsRow>;
 
@@ -360,7 +374,10 @@ export interface CommissionStorage {
   /** 幂等插入打款记录；idempotencyKey 唯一冲突返回 false（防重复打款，Layer 4） */
   insertPayout(row: PayoutRow): Promise<boolean>;
   getPayout(payoutId: string): Promise<PayoutRow | null>;
-  /** 更新打款状态与通道回执（状态机流转由 PayoutService 把关，存储层只负责落值） */
+  /**
+   * 更新打款状态与通道回执。
+   * expectedFrom 给出时为条件更新(当前状态在其中才写入),返回是否实际更新 —— 并发 / 乱序回调的最后一道闸。
+   */
   updatePayoutStatus(
     payoutId: string,
     patch: {
@@ -370,7 +387,8 @@ export interface CommissionStorage {
       processedAt?: Date;
       settledAt?: Date;
     },
-  ): Promise<void>;
+    expectedFrom?: PayoutStatus[],
+  ): Promise<boolean>;
   /** 打款列表分页（createdAt 倒序），供管理端对账 */
   listPayouts(opts?: {
     referrerUserId?: string;
@@ -447,10 +465,15 @@ export interface ConfigVersionRow {
 // ──────────────────────────────────────────────────────
 
 export interface StripeFeeConfig {
-  /** 百分比费率，默认 0.029（2.9%） */
+  /** 百分比费率(全币种统一覆盖);缺省按币种取内置默认 */
   percentRate?: number;
-  /** 固定费(cents)，默认 30（$0.30） */
+  /** 固定费(最小货币单位,全币种统一覆盖);缺省按币种取内置默认 */
   fixedCents?: number;
+  /**
+   * 按币种覆盖(键为小写币种代码)。内置默认仅为估算:USD = 2.9% + 30¢,CNY = 2.9% + 0;
+   * 实际费率因账户所在地区 / 支付方式(卡、支付宝、微信支付)/ 结算币种而异,请按自己账户的 Stripe 定价覆盖。
+   */
+  byCurrency?: Partial<Record<'usd' | 'cny', { percentRate?: number; fixedCents?: number }>>;
 }
 
 export interface ProductRewardGrantInput {
@@ -458,11 +481,18 @@ export interface ProductRewardGrantInput {
   productRef: string;
   quantity: number;
   commissionId: string;
+  /** 幂等键(`<commissionId>:<productRef>`):发放可能因重试被再次调用,接收方必须据此去重 */
+  idempotencyKey: string;
 }
 
 export interface CommissionHooks {
-  /** PRODUCT 组件审核通过后触发；由开发者实现实际发放（加额度/延长会员等） */
+  /**
+   * PRODUCT 组件的佣金**审批通过后**触发(自动通过的佣金在计佣落库后立即触发);由开发者实现实际发放（加额度/延长会员等）。
+   * 至少一次投递:用 input.idempotencyKey 去重。
+   */
   onProductRewardGrant?(input: ProductRewardGrantInput): Promise<{ granted: boolean }> | { granted: boolean };
+  /** 已发放的产品奖励因退款追回而撤销时触发(收回额度/会员等);幂等键同发放 */
+  onProductRewardRevoke?(input: ProductRewardGrantInput): Promise<void> | void;
 }
 
 export interface CommissionConfig {
@@ -537,6 +567,11 @@ export interface ClawbackResult {
   refundedCount: number;
   /** 已打款（PAID）无法自动回转、需人工追回的佣金 ID */
   paidRequiresManual: string[];
+  /**
+   * 退款时打款还在途中（CREATED / PROCESSING / UNCLAIMED）的佣金:已直接置 REFUNDED，
+   * 该打款即使之后失败 / 退回也不会再把它放回 APPROVED。若该打款最终成功，需人工追回这笔钱。
+   */
+  inFlightReversed?: Array<{ commissionId: string; payoutId: string }>;
 }
 
 // ──────────────────────────────────────────────────────
@@ -555,6 +590,6 @@ export interface ReferralStatsRow {
   totalEarningsCents: number;
   /** 待结算 cents（PENDING + APPROVED） */
   pendingCents: number;
-  /** 本月已打款 cents（PAID 且 createdAt ≥ monthStart，近似口径） */
+  /** 本月已到账打款 cents（SUCCEEDED 的 Payout，settledAt ≥ monthStart） */
   paidThisMonthCents: number;
 }

@@ -29,13 +29,11 @@
   ],
   "scripts": {
     "build": "tsc",
+    "typecheck": "tsc --noEmit",
     "dev": "tsc --watch"
   },
   "peerDependencies": {
     "vue": "^3.3.0"
-  },
-  "dependencies": {
-    "@billing-kit/core": "workspace:*"
   },
   "devDependencies": {
     "typescript": "^5.3.3",

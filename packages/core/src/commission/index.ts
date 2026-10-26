@@ -56,7 +56,7 @@ export type {
 
 // 存储
 export { InMemoryCommissionStorage } from './storage-memory.js';
-export { pgCommissionStorage } from './storage-pg.js';
+export { pgCommissionStorage, withTablePrefix, type PgCommissionStorageOptions } from './storage-pg.js';
 export { prismaCommissionStorage, type PrismaCommissionLike } from './storage-prisma.js';
 
 // 邀请关系
@@ -85,7 +85,9 @@ export {
   processCheckoutCompleted,
   processInvoicePaid,
   processChargeRefunded,
+  processDisputeCreated,
   resolveTriggerScope,
+  COMMISSION_EVENT_TYPES,
 } from './events.js';
 
 // REST 端点路由（主管线自动挂载；自定义适配器也可直接调用）
@@ -141,7 +143,12 @@ export {
   StripeConnectProvider,
   type StripeConnectProviderOptions,
 } from './provider-stripe-connect.js';
-export { PayPalProvider, mapPayPalStatus, type PayPalProviderOptions } from './provider-paypal.js';
+export {
+  PayPalProvider,
+  mapPayPalStatus,
+  type PayPalProviderOptions,
+  type PayPalWebhookRequest,
+} from './provider-paypal.js';
 
 // 打款调度器（Phase 3：提现门槛/冻结期/批量结算，产品侧 cron 周期调用）
 export {

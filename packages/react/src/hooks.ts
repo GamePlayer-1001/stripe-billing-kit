@@ -26,13 +26,16 @@ export function usePlans(): UsePlansResult {
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<Error | null>(null);
   const [tick, setTick] = useState(0);
+  // 只有首次加载才进入 loading;轮询 / 手动刷新期间保留旧数据,避免定价区块周期性闪空
+  const loadedRef = useRef(false);
 
   useEffect(() => {
     let cancelled = false;
-    setIsLoading(true);
+    if (!loadedRef.current) setIsLoading(true);
     billingFetch<Catalog>(basePath, 'catalog')
       .then((catalog) => {
         if (cancelled) return;
+        loadedRef.current = true;
         setPlans(catalog.plans);
         setError(null);
       })
@@ -59,9 +62,31 @@ export function usePlans(): UsePlansResult {
   return { plans, isLoading, error, refresh: useCallback(() => setTick((t) => t + 1), []) };
 }
 
+export interface CheckoutExtra {
+  /** credit_variable 的充值金额(最小货币单位:美分 / 分) */
+  amount?: number;
+}
+
+/**
+ * 点击后整页跳转到 Stripe:用户按「返回」时浏览器可能从 bfcache 原样恢复页面，
+ * isPending 还停在 true，按钮就永远是「跳转中…」。pageshow(persisted) 时复位。
+ */
+function useResetPendingOnPageRestore(setIsPending: (v: boolean) => void): void {
+  useEffect(() => {
+    const onShow = (e: PageTransitionEvent) => {
+      if (e.persisted) setIsPending(false);
+    };
+    window.addEventListener('pageshow', onShow);
+    return () => window.removeEventListener('pageshow', onShow);
+  }, [setIsPending]);
+}
+
 export interface UseCheckoutResult {
-  /** 调用后自动跳转 Stripe Checkout */
-  checkout: (planKey: string, quantity?: number) => Promise<void>;
+  /**
+   * 调用后自动跳转 Stripe Checkout。
+   * quantity 仅 credit_package(份数)/ daily(天数)有效;credit_variable 通过 extra.amount 传金额。
+   */
+  checkout: (planKey: string, quantity?: number, extra?: CheckoutExtra) => Promise<void>;
   isPending: boolean;
   error: Error | null;
 }
@@ -70,15 +95,16 @@ export function useCheckout(): UseCheckoutResult {
   const basePath = useBillingBasePath();
   const [isPending, setIsPending] = useState(false);
   const [error, setError] = useState<Error | null>(null);
+  useResetPendingOnPageRestore(setIsPending);
 
   const checkout = useCallback(
-    async (planKey: string, quantity?: number) => {
+    async (planKey: string, quantity?: number, extra?: CheckoutExtra) => {
       setIsPending(true);
       setError(null);
       try {
         const { url } = await billingFetch<{ url: string }>(basePath, 'checkout', {
           method: 'POST',
-          body: JSON.stringify({ planKey, quantity }),
+          body: JSON.stringify({ planKey, quantity, amount: extra?.amount }),
         });
         window.location.assign(url);
       } catch (err) {
@@ -108,18 +134,24 @@ export function useBillingStatus(): UseBillingStatusResult {
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<Error | null>(null);
   const [tick, setTick] = useState(0);
+  // refresh() 期间保留旧权益,不把 isLoading 置回 true(否则 SubscriptionGate 会短暂隐藏已解锁内容)
+  const loadedRef = useRef(false);
 
   useEffect(() => {
     let cancelled = false;
-    setIsLoading(true);
+    if (!loadedRef.current) setIsLoading(true);
     billingFetch<BillingStatus>(basePath, 'me')
       .then((s) => {
         if (cancelled) return;
+        loadedRef.current = true;
         setStatus(s);
         setError(null);
       })
       .catch((err: Error) => {
-        if (!cancelled) setError(err);
+        if (cancelled) return;
+        // 登录态失效(401):清掉旧权益，否则登出后 SubscriptionGate 还会继续展示受保护内容
+        if ((err as { status?: number }).status === 401) setStatus(null);
+        setError(err);
       })
       .finally(() => {
         if (!cancelled) setIsLoading(false);
@@ -134,6 +166,39 @@ export function useBillingStatus(): UseBillingStatusResult {
   return { status, hasAccess, isLoading, error, refresh: useCallback(() => setTick((t) => t + 1), []) };
 }
 
+export type CheckoutSyncState = 'idle' | 'syncing' | 'done' | 'error';
+
+/**
+ * 支付成功回跳页兜底(SPA 场景):对 ?session_id=cs_xxx 调 POST /sync,
+ * 防 webhook 延迟导致用户付完看不到权益。服务端会校验该会话属于当前登录用户,幂等。
+ * 权益授予仍以 webhook 为准。传 undefined 则什么都不做。
+ */
+export function useCheckoutSync(sessionId: string | null | undefined): { state: CheckoutSyncState; error: Error | null } {
+  const basePath = useBillingBasePath();
+  const [state, setState] = useState<CheckoutSyncState>('idle');
+  const [error, setError] = useState<Error | null>(null);
+
+  useEffect(() => {
+    if (!sessionId) return;
+    let cancelled = false;
+    setState('syncing');
+    billingFetch<{ ok: boolean }>(basePath, 'sync', { method: 'POST', body: JSON.stringify({ sessionId }) })
+      .then(() => {
+        if (!cancelled) setState('done');
+      })
+      .catch((err: Error) => {
+        if (cancelled) return;
+        setError(err);
+        setState('error');
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [basePath, sessionId]);
+
+  return { state, error };
+}
+
 export interface UsePortalResult {
   openPortal: () => Promise<void>;
   isPending: boolean;
@@ -144,6 +209,7 @@ export function usePortal(): UsePortalResult {
   const basePath = useBillingBasePath();
   const [isPending, setIsPending] = useState(false);
   const [error, setError] = useState<Error | null>(null);
+  useResetPendingOnPageRestore(setIsPending);
 
   const openPortal = useCallback(async () => {
     setIsPending(true);
@@ -268,7 +334,7 @@ export function useReferralEvents(userId: string, options?: UseReferralEventsOpt
   onEventRef.current = options?.onEvent;
 
   useEffect(() => {
-    if (!userId || typeof EventSource === 'undefined') return;
+    if (!userId) return;
     let es: EventSource | null = null;
     let pollTimer: ReturnType<typeof setInterval> | null = null;
     let failures = 0;
@@ -285,8 +351,12 @@ export function useReferralEvents(userId: string, options?: UseReferralEventsOpt
       es = new EventSource(`${basePath}/referrals/stream`);
       for (const type of REFERRAL_SSE_EVENT_TYPES) {
         es.addEventListener(type, (e) => {
-          const data = JSON.parse((e as MessageEvent).data as string) as never;
-          onEventRef.current?.({ type, data } as ReferralClientEvent);
+          try {
+            const data = JSON.parse((e as MessageEvent).data as string) as never;
+            onEventRef.current?.({ type, data } as ReferralClientEvent);
+          } catch {
+            // 忽略格式异常的帧
+          }
         });
       }
       es.onopen = () => {
@@ -298,12 +368,13 @@ export function useReferralEvents(userId: string, options?: UseReferralEventsOpt
       es.onerror = () => {
         if (disposed) return;
         failures += 1;
-        // 失败 3 次降级轮询(6.3.4);未满 3 次由 EventSource 自动重连
-        if (failures >= 3 && !pollTimer) {
-          es?.close();
-          es = null;
-          startPolling();
-        }
+        // readyState=CLOSED:浏览器放弃了连接且不会自动重连(HTTP 404/401/非 event-stream 响应,
+        // 例如未启用 SSE 端点)→ 立即降级。仍是 CONNECTING 的网络抖动由 EventSource 自动重连,累计 3 次再降级。
+        const dead = es?.readyState === EventSource.CLOSED || failures >= 3;
+        if (!dead) return;
+        es?.close();
+        es = null;
+        if (!pollTimer) startPolling();
       };
     };
 
@@ -317,15 +388,19 @@ export function useReferralEvents(userId: string, options?: UseReferralEventsOpt
         } catch {
           // 下个周期重试
         }
-        // 尝试恢复 SSE:再失败一次(failures=3)即刻放弃,轮询不中断
-        if (!disposed && !es) {
+        // 轮询期间持续尝试恢复 SSE:再失败一次即刻放弃(failures 预置为 2),轮询不中断
+        if (!disposed && !es && typeof EventSource !== 'undefined') {
           failures = 2;
           startSse();
         }
       }, pollingIntervalMs);
     };
 
-    startSse();
+    if (typeof EventSource === 'undefined') {
+      startPolling(); // 无 EventSource 的环境直接走轮询,而不是停在 connecting
+    } else {
+      startSse();
+    }
 
     return () => {
       disposed = true;

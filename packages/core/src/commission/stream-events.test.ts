@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { InMemoryCommissionStorage } from './storage-memory.js';
 import { ReferralService } from './referrals.js';
 import { CommissionEngine } from './engine.js';
+import { ManualPayoutProvider, PayoutService } from './payouts.js';
 import { InMemoryReferralEventBus, type ReferralStreamEvent } from './stream-events.js';
 import type { CommissionRuleRow } from './types.js';
 
@@ -99,21 +100,44 @@ describe('引擎/邀请服务事件推送', () => {
     expect(received.filter((e) => e.type === 'commission.created')).toHaveLength(1);
   });
 
-  it('审批通过推送 commission.approved，打款完成推送 commission.paid', async () => {
+  it('审批通过推送 commission.approved；commission.paid 只在打款成功(资金到账)时推送，锁定待打款不推', async () => {
     const s = setup();
     const received: ReferralStreamEvent[] = [];
     s.events.subscribe('referrer', (e) => received.push(e));
     const id = await seedCommission(s, 'order_sse2');
+    const paidEvents = () => received.filter((e) => e.type === 'commission.paid');
 
-    // AUTO_APPROVED 场景下佣金已是 APPROVED，直接打款
+    // 锁定(APPROVED → PAID 状态机闸门)不代表钱已到账 → 不推送
     expect(await s.engine.markCommissionPaid(id)).toBe(true);
-    const paid = received.filter((e) => e.type === 'commission.paid');
-    expect(paid).toHaveLength(1);
-    expect(paid[0]!.data).toMatchObject({ commissionId: id, amount: 2000 });
-
-    // 重复打款被状态机拒绝 → 不重复推送
+    expect(paidEvents()).toHaveLength(0);
+    // 重复锁定被状态机拒绝
     expect(await s.engine.markCommissionPaid(id)).toBe(false);
-    expect(received.filter((e) => e.type === 'commission.paid')).toHaveLength(1);
+
+    // 打款成功后才通知推荐人(MANUAL 通道:人工标记 SUCCEEDED)
+    await s.engine.publishPayoutSucceeded([id]);
+    expect(paidEvents()).toHaveLength(1);
+    expect(paidEvents()[0]!.data).toMatchObject({ commissionId: id, amount: 2000 });
+  });
+
+  it('PayoutService:打款提交通道后(PROCESSING)不推送;通道回执 SUCCEEDED 才推送;FAILED 回滚不推送', async () => {
+    const s = setup();
+    const received: ReferralStreamEvent[] = [];
+    s.events.subscribe('referrer', (e) => received.push(e));
+    await seedCommission(s, 'order_sse_p1');
+    await seedCommission(s, 'order_sse_p2');
+    const payouts = new PayoutService({ engine: s.engine, provider: new ManualPayoutProvider() });
+    const paidEvents = () => received.filter((e) => e.type === 'commission.paid');
+
+    const created = await payouts.createPayout({ referrerUserId: 'referrer' });
+    expect(created.payout?.status).toBe('PROCESSING');
+    expect(paidEvents()).toHaveLength(0);
+
+    expect(await payouts.applyProviderStatus(created.payout!.id, 'FAILED')).toBe(true);
+    expect(paidEvents()).toHaveLength(0);
+
+    const retry = await payouts.createPayout({ referrerUserId: 'referrer' });
+    expect(await payouts.applyProviderStatus(retry.payout!.id, 'SUCCEEDED')).toBe(true);
+    expect(paidEvents()).toHaveLength(2); // 两笔佣金各一条
   });
 
   it('绑定推荐关系推送 referral.registered（邮箱脱敏）', async () => {

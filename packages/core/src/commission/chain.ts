@@ -8,12 +8,20 @@
  * 4. 链快照固化由调用方在计佣时写入 rateBreakdown，历史归属永不改写
  */
 import type { BillingLogger } from '../config.js';
-import type { CommissionStorage } from './types.js';
+import type { CommissionStorage, ReviewTrigger } from './types.js';
 
 export interface ChainNode {
   tierLevel: number;
   referrerUserId: string;
   relationshipId: string;
+  /**
+   * 绑定时 Level 1 自动审核(ReferralService.autoReview)给该关系打了风险标记:
+   * 引擎对该级佣金一律走人工审核,不自动通过。
+   */
+  flagged: boolean;
+  riskScore?: number;
+  riskFactors?: string[];
+  trigger?: ReviewTrigger;
 }
 
 export interface BuildChainResult {
@@ -63,7 +71,21 @@ export async function buildReferralChain(
     if (rel.status === 'TERMINATED' || rel.status === 'EXPIRED') break;
 
     level += 1;
-    chain.push({ tierLevel: level, referrerUserId: referrer, relationshipId: rel.id });
+    const meta = rel.metadata ?? {};
+    const flagged = meta['flagged'] === true;
+    chain.push({
+      tierLevel: level,
+      referrerUserId: referrer,
+      relationshipId: rel.id,
+      flagged,
+      ...(flagged
+        ? {
+            riskScore: typeof meta['riskScore'] === 'number' ? meta['riskScore'] : undefined,
+            riskFactors: Array.isArray(meta['riskFactors']) ? (meta['riskFactors'] as string[]) : undefined,
+            trigger: typeof meta['trigger'] === 'string' ? (meta['trigger'] as ReviewTrigger) : undefined,
+          }
+        : {}),
+    });
     visited.add(referrer);
     currentUserId = referrer;
   }

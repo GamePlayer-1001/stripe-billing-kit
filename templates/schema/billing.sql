@@ -19,25 +19,42 @@ CREATE TABLE IF NOT EXISTS billing_subscriptions (
 );
 CREATE INDEX IF NOT EXISTS idx_billing_subs_user ON billing_subscriptions(user_id, status);
 
+-- 一次性购买(买断 / 额度包 / 日通行证 / 可变额度包)。
+-- purchased_at 是 daily 有效期的起点;credits_total/credits_used 是额度包的原子扣减账本;
+-- payment_intent_id 供退款 / 争议事件回查并撤销权益。金额为最小货币单位(USD 美分 / CNY 分)。
 CREATE TABLE IF NOT EXISTS billing_purchases (
   stripe_session_id TEXT PRIMARY KEY,
   user_id           TEXT NOT NULL,
   plan_key          TEXT NOT NULL,
   amount_total      INTEGER NOT NULL,
   currency          TEXT NOT NULL,
-  purchased_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+  purchased_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+  metadata          JSONB NOT NULL DEFAULT '{}',
+  status            TEXT NOT NULL DEFAULT 'paid',      -- paid / refunded / disputed
+  payment_intent_id TEXT,
+  quantity          INTEGER NOT NULL DEFAULT 1,
+  credits_total     INTEGER NOT NULL DEFAULT 0,
+  credits_used      INTEGER NOT NULL DEFAULT 0,
+  CONSTRAINT chk_billing_credits CHECK (credits_used >= 0 AND credits_used <= credits_total)
 );
 CREATE INDEX IF NOT EXISTS idx_billing_purchases_user ON billing_purchases(user_id);
+CREATE INDEX IF NOT EXISTS idx_billing_purchases_pi ON billing_purchases(payment_intent_id);
 
--- webhook 幂等表:event.id 唯一约束是防重复处理的原子锁
+-- webhook 幂等表:event.id 唯一约束是防重复处理的原子锁。
+-- 两阶段:认领(status=processing)→ 成功后 processed;处理失败则删除认领,Stripe 重试才能重新进入;
+-- processing 超过 webhookLeaseSeconds(默认 300s)仍未完成(进程崩溃)的事件允许被重新认领。
+-- 佣金阶段使用独立的认领键 `<event.id>#commission`。
 CREATE TABLE IF NOT EXISTS billing_events (
   stripe_event_id TEXT PRIMARY KEY,
   type            TEXT NOT NULL,
+  status          TEXT NOT NULL DEFAULT 'processed',   -- processing / processed
+  claimed_at      TIMESTAMPTZ,
   processed_at    TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
 -- ══════════════════════════════════════════════════════
--- 佣金模块（可选:未启用 commission 时无需建以下 4 张表）
+-- 佣金模块（可选:未启用 commission 时无需建以下 8 张表）
+-- 表名与产品业务表冲突时:pgCommissionStorage(db, { tablePrefix: 'billing_' }) 并把下面的表名加同样前缀
 -- 适配 pgCommissionStorage,详见 docs/COMMISSION-SYSTEM-SPEC.md 4.2
 -- ══════════════════════════════════════════════════════
 

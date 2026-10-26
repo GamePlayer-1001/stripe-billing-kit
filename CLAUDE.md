@@ -30,13 +30,13 @@ packages/
   adapter-next/       # Next.js App Router 适配器
   adapter-express/    # Express 适配器
   react/              # React 组件 + Hooks
-  vue/                # Vue 3 组件 + Composables
+  vue/                # Vue 3 Composables(无内置组件)
   electron/           # Electron 桌面应用集成
 docs/
   CHECKLIST.md        # 向所有者索取哪些密钥/ID（先读这个）
   INTEGRATION.md      # 接入全流程（主文档）
   ARCHITECTURE.md     # 架构与 HTTP 契约
-  ADVANCED-BILLING.md # 7 种计费模式详解
+  ADVANCED-BILLING.md # 9 种计费模式详解
   DATABASE_SETUP.md   # 数据库建表
   STRIPE-SETUP.md     # Stripe 后台配置步骤
 templates/
@@ -51,21 +51,21 @@ templates/
 |------|----------|------|
 | 自动包月 | `subscription` + `interval: month` | 持续订阅，自动续费 |
 | 自动包年 | `subscription` + `interval: year` | 持续订阅，自动续费 |
-| 单日通行证 | `daily` | 一次性单日，非自动续费 |
+| 单日通行证 | `daily` | 一次性，购买时刻起 N×24 小时，非自动续费 |
 | 额度套餐包 | `credit_package` | 一次购买 N 点，消耗完再买（固定档位） |
 | 可变价格额度包 | `credit_variable` | 用户自选金额充值，兑换比率由业务代码决定 |
 | 按量实时计费 | `metered` | Stripe Meter，月底汇总出账 |
 | 试用→自动转包月 | `trial_then_subscribe` | 试用期须绑卡，到期自动扣款 |
 | 试用→不续费取消 | `trial_no_convert` | 试用期无需绑卡，到期即止 |
-| 单次试用套餐 | `first_trial` | 只能订阅一次，订阅后不再显示 |
+| 单次试用套餐 | `first_trial` | 每用户仅一次，结束自动转 `trialConvertsTo` 套餐 |
 
 ## 第三步：接入流程（按顺序执行）
 
 ### 1. 索取密钥（读 docs/CHECKLIST.md）
 
 所有者需要提供：
-- `STRIPE_SECRET_KEY` = `sk_live_...` 或 `sk_test_...`
-- `STRIPE_PUBLISHABLE_KEY` = `pk_live_...` 或 `pk_test_...`
+- `STRIPE_SECRET_KEY` = `sk_live_...` / `sk_test_...`，或 Restricted Key `rk_live_...` / `rk_test_...`
+- `STRIPE_PUBLISHABLE_KEY` = `pk_live_...` / `pk_test_...`（**可选**，仅前端用 Stripe.js 才需要）
 - `STRIPE_WEBHOOK_SECRET` = `whsec_...`
 - 各套餐的 `PRICE_ID` 或 `lookup_key`
 
@@ -80,25 +80,27 @@ cp templates/env.template .env.local
 ### 3. 建数据库
 
 ```bash
-# 按数据库类型选一个执行
-psql -U user -d dbname -f templates/schema/postgres.sql
-mysql -u user -p dbname < templates/schema/mysql.sql
-sqlite3 app.db < templates/schema/sqlite.sql
-# 或用 Prisma：
-npx prisma db push --schema=templates/schema/billing.prisma
+# Postgres 直连：
+psql -U user -d dbname -f templates/schema/billing.sql
+# MySQL / SQLite / 其它：合并 templates/schema/billing.prisma 到项目 schema 后：
+npx prisma migrate dev
+# 详见 docs/DATABASE_SETUP.md
 ```
 
 ### 4. 挂路由（按框架选一）
 
 **Next.js App Router：**
 ```ts
-// app/api/billing/[action]/route.ts
-export { GET, POST } from '@billing-kit/adapter-next';
+// app/api/billing/[...billing]/route.ts
+import { createNextBillingHandler } from '@billing-kit/next';
+import { billingConfig } from '@/billing.config';
+const handler = createNextBillingHandler(billingConfig, { resolveUser });
+export const { GET, POST } = handler;
 ```
 
 **Express：**
 ```ts
-import { createExpressBillingRouter } from '@billing-kit/adapter-express';
+import { createExpressBillingRouter } from '@billing-kit/express';
 app.use('/api/billing', createExpressBillingRouter(billingConfig, { resolveUser }));
 ```
 
@@ -106,17 +108,19 @@ app.use('/api/billing', createExpressBillingRouter(billingConfig, { resolveUser 
 
 **React：**
 ```tsx
-import { PricingTable, CheckoutButton, useBilling } from '@billing-kit/react';
-<PricingTable config={billingConfig} onSelect={(plan) => checkout(plan.key)} />
+import { PricingSection, SubscriptionGate, BillingPortalButton } from '@billing-kit/react';
+<PricingSection />   // 内置定价区块；或 usePlans() + useCheckout() 自绘
 ```
 
 **Vue 3：**
 ```vue
 <script setup>
-import { PricingTable, CheckoutButton } from '@billing-kit/vue';
+import { usePlans, useCheckout } from '@billing-kit/vue';
+const { plans } = usePlans();
+const { checkout } = useCheckout();
 </script>
 <template>
-  <PricingTable :config="billingConfig" @select="checkout" />
+  <button v-for="p in plans" :key="p.key" @click="checkout(p.key)">{{ p.product.name }}</button>
 </template>
 ```
 
@@ -140,15 +144,17 @@ pnpm test
 ```
 You are working on a Stripe billing integration project.
 Official docs base: https://stripe.com/docs
-Always use stripe-node SDK (npm: stripe). Current recommended version: ^17.x
+Always use stripe-node SDK (npm: stripe). This repo pins ^22 (see packages/core/package.json).
 Always verify API shapes at https://stripe.com/docs/api before implementing.
 
 Key patterns in this project:
 - BillingConfig drives all SDK calls (see packages/core/src/config.ts)
-- Never hardcode price IDs; use lookup_key via getCatalog()
-- Webhook handler must verify signature + deduplicate by event.id
-- syncStripeToDb() is the single source of truth for DB state
-- All 7 plan types are handled in packages/core/src/checkout.ts
+- Never hardcode price IDs; reference plans by lookup_key (plan.ref); the catalog is exposed via getCatalog(config)
+- Webhook handler must verify signature + two-phase dedupe by event.id (claim → complete; release on failure so Stripe retries)
+- syncStripeToDb() is the single source of truth for subscription state
+- All 9 plan types are handled in packages/core/src/checkout.ts
+- Keys: sk_ or restricted rk_; publishable key optional. Currencies: USD / CNY (minor units)
+- Hooks are at-least-once: make them idempotent (key on sessionId)
 - planKey is the only thing the frontend passes; server resolves to priceId
 ```
 

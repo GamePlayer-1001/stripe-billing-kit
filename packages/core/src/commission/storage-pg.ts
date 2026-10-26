@@ -135,12 +135,41 @@ function toRuleRow(r: any): CommissionRuleRow {
   };
 }
 
+/** 佣金模块使用的 8 张表(默认无前缀)。与产品业务表重名时用 tablePrefix 隔离 */
+const COMMISSION_TABLES = [
+  'referral_codes',
+  'referral_relationships',
+  'commission_rules',
+  'commissions',
+  'audit_queue_items',
+  'configuration_versions',
+  'payouts',
+  'commission_jobs',
+] as const;
+
+export interface PgCommissionStorageOptions {
+  /**
+   * 表名前缀,如 'billing_' → billing_commissions / billing_payouts …(需在建表 SQL 里使用同样的前缀)。
+   * 默认空:沿用 templates/schema/billing.sql 的原表名。
+   */
+  tablePrefix?: string;
+}
+
+/** 给 SQL 里的佣金表名统一加前缀(按词边界替换,不会误伤 commission_id / commission_ids 等列名) */
+export function withTablePrefix(db: PgLike, prefix: string): PgLike {
+  if (!prefix) return db;
+  if (!/^[a-z_][a-z0-9_]*$/i.test(prefix)) throw new Error(`非法的 tablePrefix: ${prefix}`);
+  const re = new RegExp(`\\b(${COMMISSION_TABLES.join('|')})\\b`, 'g');
+  return { query: (text, values) => db.query(text.replace(re, `${prefix}$1`), values) };
+}
+
 /**
  * Postgres 佣金存储实现。建表 SQL 见 templates/schema/billing.sql 佣金部分。
  * 幂等关键点:insertCommission 用 ON CONFLICT (order_id, referrer_user_id, tier_level)
  * DO NOTHING 在数据库层拦截重复计佣(webhook 重放/并发投递)。
  */
-export function pgCommissionStorage(db: PgLike): CommissionStorage {
+export function pgCommissionStorage(rawDb: PgLike, options?: PgCommissionStorageOptions): CommissionStorage {
+  const db = withTablePrefix(rawDb, options?.tablePrefix ?? '');
   return {
     async getReferralCodeByCode(code) {
       const { rows } = await db.query(
@@ -200,7 +229,10 @@ export function pgCommissionStorage(db: PgLike): CommissionStorage {
       await db.query(
         `INSERT INTO referral_relationships
            (id, referrer_user_id, referee_user_id, original_code, status, created_at, activated_at, metadata)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+         ON CONFLICT (referrer_user_id, referee_user_id) DO UPDATE SET
+           id = EXCLUDED.id, original_code = EXCLUDED.original_code, status = EXCLUDED.status,
+           created_at = EXCLUDED.created_at, activated_at = EXCLUDED.activated_at, metadata = EXCLUDED.metadata`,
         [
           row.id,
           row.referrerUserId,
@@ -271,8 +303,10 @@ export function pgCommissionStorage(db: PgLike): CommissionStorage {
     },
 
     async countMonthlyConversions(referrerUserId, monthStart) {
+      // 转化 = 本月被激活(首付成功)的推荐关系;不是佣金行数(续费 / 多级 / 已退款行都不应重复计数)
       const { rows } = await db.query(
-        'SELECT COUNT(*)::int AS count FROM commissions WHERE referrer_user_id = $1 AND created_at >= $2',
+        `SELECT COUNT(*)::int AS count FROM referral_relationships
+         WHERE referrer_user_id = $1 AND status = 'ACTIVE' AND activated_at >= $2`,
         [referrerUserId, monthStart],
       );
       return rows[0]?.count ?? 0;
@@ -313,6 +347,14 @@ export function pgCommissionStorage(db: PgLike): CommissionStorage {
         [since, limit, offset],
       );
       return rows.map(toCommissionRow);
+    },
+
+    async setCommissionGrantStatus(commissionId, from, to) {
+      const { rowCount } = await db.query(
+        'UPDATE commissions SET grant_status = $3 WHERE id = $1 AND grant_status = ANY($2)',
+        [commissionId, from, to],
+      );
+      return (rowCount ?? 0) > 0;
     },
 
     async markCommissionsRefunded(orderId) {
@@ -444,15 +486,24 @@ export function pgCommissionStorage(db: PgLike): CommissionStorage {
     },
 
     async replaceRules(programId, rules) {
-      // 回滚应用快照:整体替换该 program 的规则(建议产品侧在事务内调用)
-      await db.query('DELETE FROM commission_rules WHERE program_id = $1', [programId]);
+      // 回滚应用快照。不能先 DELETE 再 INSERT:两步之间的 webhook 会读到空规则集 → NO_MATCHING_RULE → 佣金丢失。
+      // 先 upsert 快照里的规则,再把「不在快照里」的规则停用(不删,保留历史);任何时刻都至少有一套规则可用。
       for (const r of rules) {
         await db.query(
           `INSERT INTO commission_rules
              (id, program_id, plan_key, trigger_scope, tier_level, components, commission_base,
               platform_fee_handling_mode, hold_period_days, auto_approve_under_cents,
               require_review_over_cents, is_active, priority)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+           ON CONFLICT (id) DO UPDATE SET
+             program_id = EXCLUDED.program_id, plan_key = EXCLUDED.plan_key, trigger_scope = EXCLUDED.trigger_scope,
+             tier_level = EXCLUDED.tier_level, components = EXCLUDED.components,
+             commission_base = EXCLUDED.commission_base,
+             platform_fee_handling_mode = EXCLUDED.platform_fee_handling_mode,
+             hold_period_days = EXCLUDED.hold_period_days,
+             auto_approve_under_cents = EXCLUDED.auto_approve_under_cents,
+             require_review_over_cents = EXCLUDED.require_review_over_cents,
+             is_active = EXCLUDED.is_active, priority = EXCLUDED.priority`,
           [
             r.id,
             r.programId,
@@ -470,12 +521,16 @@ export function pgCommissionStorage(db: PgLike): CommissionStorage {
           ],
         );
       }
+      await db.query(
+        'UPDATE commission_rules SET is_active = false WHERE program_id = $1 AND is_active = true AND NOT (id = ANY($2))',
+        [programId, rules.map((r) => r.id)],
+      );
     },
 
     async getReferralStats(referrerUserId, opts) {
       const now = new Date();
-      const monthStart = opts?.monthStart ?? new Date(now.getFullYear(), now.getMonth(), 1);
-      const [codeRes, relRes, comRes] = await Promise.all([
+      const monthStart = opts?.monthStart ?? new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
+      const [codeRes, relRes, comRes, paidRes] = await Promise.all([
         db.query('SELECT total_invites, converted_count FROM referral_codes WHERE user_id = $1', [
           referrerUserId,
         ]),
@@ -487,9 +542,13 @@ export function pgCommissionStorage(db: PgLike): CommissionStorage {
         db.query(
           `SELECT
              COALESCE(SUM(amount) FILTER (WHERE status IN ('PENDING', 'APPROVED', 'PAID')), 0)::int AS total_earnings,
-             COALESCE(SUM(amount) FILTER (WHERE status IN ('PENDING', 'APPROVED')), 0)::int AS pending,
-             COALESCE(SUM(amount) FILTER (WHERE status = 'PAID' AND created_at >= $2), 0)::int AS paid_this_month
+             COALESCE(SUM(amount) FILTER (WHERE status IN ('PENDING', 'APPROVED')), 0)::int AS pending
            FROM commissions WHERE referrer_user_id = $1`,
+          [referrerUserId],
+        ),
+        db.query(
+          `SELECT COALESCE(SUM(amount), 0)::int AS paid_this_month FROM payouts
+           WHERE referrer_user_id = $1 AND status = 'SUCCEEDED' AND settled_at >= $2`,
           [referrerUserId, monthStart],
         ),
       ]);
@@ -501,7 +560,7 @@ export function pgCommissionStorage(db: PgLike): CommissionStorage {
         activeRelationships: relRes.rows[0]?.count ?? 0,
         totalEarningsCents: agg?.total_earnings ?? 0,
         pendingCents: agg?.pending ?? 0,
-        paidThisMonthCents: agg?.paid_this_month ?? 0,
+        paidThisMonthCents: paidRes.rows[0]?.paid_this_month ?? 0,
       } satisfies ReferralStatsRow;
     },
 
@@ -544,24 +603,31 @@ export function pgCommissionStorage(db: PgLike): CommissionStorage {
       return row ? toPayoutRow(row) : null;
     },
 
-    async updatePayoutStatus(payoutId, patch) {
-      await db.query(
+    async updatePayoutStatus(payoutId, patch, expectedFrom) {
+      const values: unknown[] = [
+        payoutId,
+        patch.status,
+        patch.providerTransactionId ?? null,
+        patch.failureReason ?? null,
+        patch.processedAt ?? null,
+        patch.settledAt ?? null,
+      ];
+      let guard = '';
+      if (expectedFrom?.length) {
+        values.push(expectedFrom);
+        guard = ` AND status = ANY($${values.length})`;
+      }
+      const { rowCount } = await db.query(
         `UPDATE payouts
          SET status = $2,
              provider_transaction_id = COALESCE($3, provider_transaction_id),
              failure_reason = COALESCE($4, failure_reason),
              processed_at = COALESCE($5, processed_at),
              settled_at = COALESCE($6, settled_at)
-         WHERE id = $1`,
-        [
-          payoutId,
-          patch.status,
-          patch.providerTransactionId ?? null,
-          patch.failureReason ?? null,
-          patch.processedAt ?? null,
-          patch.settledAt ?? null,
-        ],
+         WHERE id = $1${guard}`,
+        values,
       );
+      return (rowCount ?? 0) > 0;
     },
 
     async listPayouts(opts) {

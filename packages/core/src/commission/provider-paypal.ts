@@ -10,6 +10,7 @@
  * - 税务提示：走 PayPal 时平台需自行收集 W-9/W-8BEN（美国 $600/年 门槛）。
  */
 import type { PayoutProvider, PayoutStatus, ProviderTransaction } from './types.js';
+import { PayoutProviderError, isRejectionStatus } from './provider-errors.js';
 
 export interface PayPalProviderOptions {
   clientId: string;
@@ -20,8 +21,19 @@ export interface PayPalProviderOptions {
   resolveReceiverEmail(referrerUserId: string): Promise<string | null>;
   /** 打款邮件主题（默认中文通用文案） */
   emailSubject?: string;
+  /**
+   * PayPal 开发者后台里该 webhook 的 ID。配置后 handleProviderEvent 会调用 PayPal 的验签接口校验事件真伪;
+   * 未配置时 handleProviderEvent 直接拒绝(绝不处理未验签的事件 —— 伪造的 FAILED 事件会把佣金回滚后重复打款)。
+   */
+  webhookId?: string;
   /** 测试注入用；缺省用全局 fetch */
   fetchImpl?: typeof fetch;
+}
+
+/** 适配器把 PayPal webhook 的原始请求交给 handleProviderEvent 的形态(验签需要原始 body 与签名头) */
+export interface PayPalWebhookRequest {
+  headers: Record<string, string | undefined>;
+  rawBody: string;
 }
 
 /** PayPal transaction_status / batch_status → 内部打款状态 */
@@ -84,7 +96,12 @@ export class PayPalProvider implements PayoutProvider {
       },
       body: 'grant_type=client_credentials',
     });
-    if (!res.ok) throw new Error(`PayPal OAuth 失败：HTTP ${res.status}`);
+    if (!res.ok) {
+      throw new PayoutProviderError(`PayPal OAuth 失败：HTTP ${res.status}`, {
+        definitive: isRejectionStatus(res.status),
+        statusCode: res.status,
+      });
+    }
     const data = (await res.json()) as { access_token: string; expires_in: number };
     this.token = { value: data.access_token, expiresAt: Date.now() + data.expires_in * 1000 };
     return this.token.value;
@@ -99,7 +116,12 @@ export class PayPalProvider implements PayoutProvider {
     });
     if (!res.ok) {
       const text = await res.text().catch(() => '');
-      throw new Error(`PayPal API 失败：${method} ${path} HTTP ${res.status} ${text}`);
+      // sender_batch_id 重复 = 这个批次其实已经提交过(上次提交的响应丢了):结果不确定,不能当作失败回滚
+      const duplicateBatch = /sender_batch_id|duplicate/i.test(text) && /already|duplicate|exist/i.test(text);
+      throw new PayoutProviderError(`PayPal API 失败：${method} ${path} HTTP ${res.status} ${text}`, {
+        definitive: isRejectionStatus(res.status) && !duplicateBatch,
+        statusCode: res.status,
+      });
     }
     return (await res.json()) as T;
   }
@@ -117,7 +139,9 @@ export class PayPalProvider implements PayoutProvider {
     currency: string;
   }): Promise<{ providerTransactionId: string; status: PayoutStatus }> {
     const email = await this.opts.resolveReceiverEmail(input.referrerUserId);
-    if (!email) throw new Error(`PayPal 收款邮箱未填写：${input.referrerUserId}`);
+    if (!email) {
+      throw new PayoutProviderError(`PayPal 收款邮箱未填写：${input.referrerUserId}`, { definitive: true });
+    }
     // Layer 4：sender_batch_id = payoutId，PayPal 侧同 batch id 不重复打款
     const data = await this.request<{
       batch_header: { payout_batch_id: string; batch_status: string };
@@ -151,43 +175,83 @@ export class PayPalProvider implements PayoutProvider {
     return mapPayPalStatus(itemStatus ?? data.batch_header.batch_status);
   }
 
-  /** 处理 PayPal webhook（PAYMENT.PAYOUTS-ITEM.*）；sender_item_id 即 payoutId */
+  /** 校验 PayPal webhook 签名(调用 PayPal verify-webhook-signature 接口) */
+  private async verifyWebhook(req: PayPalWebhookRequest): Promise<boolean> {
+    const h = (name: string) => req.headers[name] ?? req.headers[name.toUpperCase()];
+    const result = await this.request<{ verification_status?: string }>(
+      'POST',
+      '/v1/notifications/verify-webhook-signature',
+      {
+        auth_algo: h('paypal-auth-algo'),
+        cert_url: h('paypal-cert-url'),
+        transmission_id: h('paypal-transmission-id'),
+        transmission_sig: h('paypal-transmission-sig'),
+        transmission_time: h('paypal-transmission-time'),
+        webhook_id: this.opts.webhookId,
+        webhook_event: JSON.parse(req.rawBody),
+      },
+    );
+    return result.verification_status === 'SUCCESS';
+  }
+
+  /**
+   * 处理 PayPal webhook（PAYMENT.PAYOUTS-ITEM.*）；sender_item_id 即 payoutId。
+   * 入参必须是 PayPalWebhookRequest({ headers, rawBody }),先验签再解析;未配置 webhookId 或验签失败一律抛错。
+   */
   async handleProviderEvent(rawEvent: unknown): Promise<{ payoutId: string; status: PayoutStatus } | null> {
-    const event = rawEvent as {
+    if (!this.opts.webhookId) {
+      throw new Error('PayPalProvider 未配置 webhookId,拒绝处理未验签的 webhook 事件');
+    }
+    const req = rawEvent as PayPalWebhookRequest | null;
+    if (!req || typeof req.rawBody !== 'string' || !req.headers) {
+      throw new Error('PayPal webhook 需要传入 { headers, rawBody } 以便验签');
+    }
+    if (!(await this.verifyWebhook(req))) {
+      throw new Error('PayPal webhook 验签失败');
+    }
+    const event = JSON.parse(req.rawBody) as {
       event_type?: string;
       resource?: { payout_item?: { sender_item_id?: string } };
-    } | null;
-    const status = event?.event_type ? PAYPAL_EVENT_STATUS[event.event_type] : undefined;
-    const payoutId = event?.resource?.payout_item?.sender_item_id;
+    };
+    const status = event.event_type ? PAYPAL_EVENT_STATUS[event.event_type] : undefined;
+    const payoutId = event.resource?.payout_item?.sender_item_id;
     if (!status || !payoutId) return null;
     return { payoutId, status };
   }
 
-  /** 对账：Transaction Search API 拉取时段流水（需开通 Transaction Search 权限） */
-  async listTransactions(from: Date, to: Date): Promise<ProviderTransaction[]> {
-    const params = new URLSearchParams({
-      start_date: from.toISOString(),
-      end_date: to.toISOString(),
-      fields: 'transaction_info',
-      page_size: '500',
-    });
-    const data = await this.request<{
-      transaction_details?: Array<{
-        transaction_info: {
-          transaction_id: string;
-          transaction_amount: { value: string; currency_code: string };
-          transaction_status: string;
-          transaction_initiation_date: string;
+  /**
+   * 按批次号精确查询打款(对账用)。
+   * 不用 Transaction Search:它返回的 transaction_id 与创建打款时拿到的 payout_batch_id 不是同一个 ID,无法匹配。
+   */
+  async lookupTransactions(providerTransactionIds: string[]): Promise<ProviderTransaction[]> {
+    const out: ProviderTransaction[] = [];
+    for (const id of providerTransactionIds) {
+      const data = await this.request<{
+        batch_header: {
+          payout_batch_id: string;
+          batch_status: string;
+          amount?: { value: string; currency: string };
+          time_created?: string;
         };
-      }>;
-    }>('GET', `/v1/reporting/transactions?${params.toString()}`);
-    return (data.transaction_details ?? []).map((d) => ({
-      providerTransactionId: d.transaction_info.transaction_id,
-      // PayPal 金额为字符串（元），转 cents；负数（出账）取绝对值统一口径
-      amount: Math.abs(Math.round(Number(d.transaction_info.transaction_amount.value) * 100)),
-      currency: d.transaction_info.transaction_amount.currency_code.toLowerCase(),
-      status: mapPayPalStatus(d.transaction_info.transaction_status),
-      createdAt: new Date(d.transaction_info.transaction_initiation_date),
-    }));
+        items?: Array<{ transaction_status?: string }>;
+      }>('GET', `/v1/payments/payouts/${encodeURIComponent(id)}`);
+      const amount = data.batch_header.amount;
+      out.push({
+        providerTransactionId: data.batch_header.payout_batch_id,
+        amount: amount ? Math.round(Number(amount.value) * 100) : 0,
+        currency: (amount?.currency ?? 'USD').toLowerCase(),
+        status: mapPayPalStatus(data.items?.[0]?.transaction_status ?? data.batch_header.batch_status),
+        createdAt: data.batch_header.time_created ? new Date(data.batch_header.time_created) : new Date(),
+      });
+    }
+    return out;
+  }
+
+  /**
+   * 对账请使用 lookupTransactions(reconcilePayouts 会自动选用)。
+   * Transaction Search 的 transaction_id 与 payout_batch_id 不同源,这里不再返回它以免误报。
+   */
+  async listTransactions(): Promise<ProviderTransaction[]> {
+    return [];
   }
 }

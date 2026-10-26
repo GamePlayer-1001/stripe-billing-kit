@@ -9,7 +9,7 @@ export async function createPortalSession(ctx: BillingContext, userId: string): 
   }
   const session = await ctx.stripe.billingPortal.sessions.create({
     customer: customer.stripeCustomerId,
-    return_url: ctx.config.urls.portalReturn,
+    ...(ctx.config.urls.portalReturn ? { return_url: ctx.config.urls.portalReturn } : {}),
   });
   return { url: session.url };
 }

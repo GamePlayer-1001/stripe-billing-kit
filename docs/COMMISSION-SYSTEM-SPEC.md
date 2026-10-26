@@ -1,8 +1,26 @@
 # Stripe Billing Kit - 佣金系统开发规范
 
-**版本**: 1.3.0  
-**最后更新**: 2026-07-27  
-**状态**: MVP 需求定稿
+**版本**: 1.4.0  
+**最后更新**: 2026-10-25  
+**状态**: MVP 需求定稿 + 实现对齐(见下方「v1.4.0 实现对齐说明」,与下文原始描述冲突时以本说明为准)
+
+> ## v1.4.0 实现对齐说明
+>
+> 以下是实现过程中确定、并与早期规范正文不一致的口径,**以此为准**:
+>
+> 1. **币种**:仅 USD / CNY(2 位小数,金额为最小货币单位)。Stripe 手续费按币种估算(`stripeFee.byCurrency`,内置 USD = 2.9% + 30¢、CNY = 2.9% + 0,仅为估算,请按账户实际费率覆盖);净额与佣金不为负。
+> 2. **订单 ID 与触发源**:一次性支付(one_time / credit_* / daily)→ `checkout.session.completed`(资金到账后,含 `async_payment_succeeded`),orderId = Session ID;**订阅类(含首付、试用转正后第一笔、续费、按量)→ `invoice.paid`,orderId = Invoice ID**。账期序号 = 该订阅已付款的周期账单数,第 1 个付款账期是 `FIRST_PAYMENT`,之后 `RECURRING_PAYMENT`;因此 `PERIOD_INDEX` 阶梯与「试用转正后的首付」都按真实账期工作。
+> 3. **退款 / 争议**:`charge.refunded`(全额)与 `charge.dispute.created` → 经 charge 回查 Invoice ID 或 Session ID 追回 PENDING/APPROVED 佣金(PAID 需人工);已发放的产品奖励通过 `onProductRewardRevoke` 撤销。规范 7.3 里的伪代码(按比例 clawbackAmount)未实现,部分退款只告警。
+> 4. **产品奖励发放**:`PRODUCT` 组件在**佣金审批通过后**才发放(自动通过的在计佣落库后立即发放),发放幂等键 `<commissionId>:<productRef>` 透传给 `onProductRewardGrant`;重放 / 重复投递不会二次发放。
+> 5. **审核**:`requireReviewOverCents`(金额 > 阈值)与 `autoApproveUnderCents`(金额 ≥ 该值不自动通过)任一命中即走人工审核;`ReferralService.autoReview` 把 Level 1 规则接入绑定流程——阻断类不绑定,标记类打风险标记使该关系的佣金一律人工审核;周期审计(Level 3)对高风险推荐人的未打款佣金入队的同时把 APPROVED 冻结回 PENDING,使其不可被自动结算且可在审核端点处置。
+> 6. **规则匹配**:先比具体度(planKey 精确 > tierLevel 精确),同具体度再比 `priority`。
+> 7. **转化口径**:`REFERRER_MONTHLY_CONVERSIONS` = 本月被激活(首付成功)的推荐关系数,不含正在计算的这一单,不是佣金行数。
+> 8. **PAID 的含义**:佣金被某次打款**锁定**(防重复打款闸门),不等于资金到账;`commission.paid` 事件与「本月已打款」统计以打款 `SUCCEEDED` 为准。卡在 `CREATED` 的打款用 `PayoutService.resumeCreatedPayouts()` 恢复(同一幂等键重提)。Stripe Connect 的 `transfer.reversed` 经主 webhook 自动回滚佣金;PayPal 回调走 `POST payouts/paypal-webhook`,**必须配置 `webhookId` 并验签**;非 MANUAL 通道不允许后台手动改打款状态。
+> 8a. **打款结果不确定时不回滚**:提交通道时的异常分两类。通道明确拒绝(HTTP 4xx、Stripe `InvalidRequest/Authentication/Permission/RateLimit` 类错误、`PayoutProviderError{definitive:true}`)→ 打款 `FAILED`、佣金回滚 `APPROVED`;其余(超时、网络中断、5xx、回执落库失败)→ 通道可能已经付款,打款保持 `CREATED`、佣金保持 `PAID`(`createPayout` 返回 `created: true, reason: 'PROVIDER_UNCERTAIN'`),由 `resumeCreatedPayouts()` 用**同一个** payoutId(通道幂等键)重提。务必周期性调用 `resumeCreatedPayouts()`(与 `runScheduledPayouts` 一起放进 cron);重提被通道明确拒绝会自动转 `FAILED` 并释放佣金,超过 20 小时的交人工核对通道流水。已到账(`SUCCEEDED`)的打款被冲回(Stripe Connect 全额 `transfer.reversed`)→ `RETURNED`,佣金放回 `APPROVED`;部分冲回不算退回。
+> 8b. **退款与在途打款**:退款追回时,若佣金所在打款还在 `CREATED/PROCESSING/UNCLAIMED`,佣金直接置 `REFUNDED`(结果里的 `inFlightReversed`),该打款之后失败也不会把它放回 `APPROVED` 重付;若打款最终成功,这笔钱需人工追回(日志 `commission.payout.paid_refunded_commission`)。已 `SUCCEEDED` 的仍在 `paidRequiresManual`。
+> 8c. **冻结期**:`validUntil`(规则的 `holdPeriodDays`)由定时结算 `runScheduledPayouts` 强制(`respectHoldPeriod` 默认 true);管理员手动 `createPayout` / `POST admin/payouts` 默认**不**按冻结期过滤(是管理员的明确动作),传 `respectHoldPeriod: true` 则只结算已过冻结期的佣金。定时结算默认一轮不限制打款笔数(`maxPayoutsPerRun` 可选),单个推荐人出错不会阻塞其他人。
+> 9. **Webhook 可靠性**:佣金阶段是独立的、可重试的认领阶段(`<event.id>#commission`),失败时 Stripe 重试只重跑佣金;DB outbox(`commission/jobs.ts`)是可选的通用后台任务队列,主链路不依赖它。
+> 10. **表名**:佣金 8 张表默认无前缀;`pgCommissionStorage(db, { tablePrefix })` 可统一加前缀避免与业务表重名。
 
 ---
 
@@ -1058,13 +1076,11 @@ sequenceDiagram
 
 | Stripe Event | Our Action |
 |-------------|-----------|
-| `checkout.session.completed` | ✅ 触发佣金计算（主要入口） |
-| `customer.subscription.created` | ⏺️ 订阅创建，记录关系 |
-| `customer.subscription.updated` | ⏺️ 订阅变更，重新计算 |
-| `customer.subscription.deleted` | ❌ 取消订阅，停止计佣 |
-| `invoice.payment_succeeded` | ✅ 订阅续费，recurring commission |
-| `invoice.payment_failed` | ⚠️ 支付失败，通知续费 |
-| `charge.refunded` | 🔙 退款，追回佣金（clampback） |
+| `checkout.session.completed` / `checkout.session.async_payment_succeeded` | ✅ 一次性支付(资金到账后)触发佣金计算,orderId = Session ID |
+| `invoice.paid` | ✅ 订阅类触发佣金计算(首付 / 续费 / 按量),orderId = Invoice ID,账期序号按已付款周期账单数 |
+| `customer.subscription.*` / `invoice.payment_failed` | ⏺️ 主管线同步订阅状态与通知,不直接触发佣金 |
+| `charge.refunded`(全额)/ `charge.dispute.created` | 🔙 退款 / 拒付,追回 PENDING/APPROVED 佣金并撤销已发放产品奖励 |
+| `transfer.reversed` | 🔙 Stripe Connect 打款被冲回,佣金回滚为 APPROVED |
 
 ### 5.4 高并发与幂等设计
 
@@ -1135,18 +1151,21 @@ async function handleWebhook(req: Request): Promise<Response> {
 | 端点 | 方法 | 说明 | 限流/防护 |
 |-----|------|------|----------|
 | `/api/referrals/generate` | POST | 生成/获取我的邀请码与链接 | 登录态 |
-| `/api/referrals/validate-code` | POST | 校验邀请码有效性（注册页用） | IP + code 双维度限流（20 次/分钟） |
+| `/api/referrals/validate-code` | POST | 校验邀请码有效性（注册页用） | 公开端点。core 与内置适配器**不做**限流 —— 在网关 / 反向代理限流，或给适配器传 `rateLimit` 钩子（返回 false → 429），建议 IP + code 双维度（如 20 次/分钟） |
 | `/api/referrals/:userId/stats` | GET | 邀请统计（人数/转化/收益） | 登录态，仅本人 |
 | `/api/referrals/:userId/commissions` | GET | 佣金明细列表（分页） | 登录态，仅本人 |
 | `/api/referral/change-referrer` | POST | 更换推荐人 | 登录态 + 频率限制（如 30 天 1 次可配置） |
 | `/api/referrals/stream` | GET | SSE 实时推送（见 6.3） | 登录态 |
-| `/api/payouts/request` | POST | 发起提现申请 | 登录态 + 防抖 + 分布式锁 |
-| `/api/payouts/:userId` | GET | 提现记录列表 | 登录态，仅本人 |
 | `/api/admin/audit-queue` | GET | 人工审核队列 | 管理员 |
 | `/api/admin/commissions/:id/review` | POST | 审批/拒绝佣金 | 管理员 + 拒绝必填原因 |
-| `/api/admin/payouts/batch` | POST | 批量打款 | 管理员 + 二次确认 |
-| `/api/admin/config/versions` | GET/POST | 配置版本列表/创建 | 管理员（仅后台 UI 调用，无程序化 API） |
+| `/api/admin/payouts` | GET/POST | 打款列表（对账用）/ 发起批量结算（body: `referrerUserId`、可选 `commissionIds`、可选 `respectHoldPeriod: true` 只结算已过冻结期的佣金） | 管理员（需装配 `PayoutService`） |
+| `/api/admin/payouts/:id/status` | POST | 人工标记打款结果 | 管理员，**仅 MANUAL 通道**；Stripe Connect / PayPal 以通道回执为准 |
+| `/api/payouts/paypal-webhook` | POST | PayPal 打款回执（raw body，验签后更新状态） | 通道验签（需配置 `webhookId`） |
+| `/api/admin/config/versions` | GET/POST | 配置版本列表/创建 | 管理员 |
 | `/api/admin/config/versions/:n/activate` | POST | 激活/回滚指定版本 | 管理员 |
+
+> 适配器选项：`resolveAdmin(req)` 决定谁是管理员（不传则所有 `/admin/*` 一律 403）；`basePath`（Next）指定挂载前缀；SSE 需要 `new CommissionEngine({ config: { …, events: new InMemoryReferralEventBus() } })`。
+> 提现申请 / 提现记录列表（用户侧 `payouts/request`、`payouts/:userId`）不在内置端点里：推荐人看自己的佣金用 `referrals/:userId/commissions`，结算由管理员或定时任务（`runScheduledPayouts`）发起。
 
 > 命名约定：面向推荐人的端点在 `/api/referrals/*` 与 `/api/payouts/*`；管理端一律在 `/api/admin/*` 下并要求管理员鉴权。所有写操作端点均为幂等或带防重复提交保护。
 

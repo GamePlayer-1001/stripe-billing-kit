@@ -7,7 +7,7 @@
  *
  * 三者均为纯函数（无 IO），Wizard/CLI/CI 皆可直接调用。
  */
-import { calculateStripeFee } from './engine.js';
+import { calculateStripeFee, matchRule } from './engine.js';
 import type { AutoReviewRules } from './audit.js';
 import type {
   CommissionRuleRow,
@@ -135,8 +135,10 @@ function worstCaseComponentCash(
 }
 
 export interface ProfitEstimateOptions {
-  /** 演算订单金额(cents)，如 10000 = $100 */
+  /** 演算订单金额(最小货币单位)，如 10000 = $100 / ¥100 */
   orderAmountCents: number;
+  /** 订单币种(usd / cny),决定手续费估算,默认 usd */
+  currency?: string;
   /** 各级规则（每条视为一条佣金腿，与多级合计口径一致） */
   rules: Array<Pick<CommissionRuleRow, 'components' | 'commissionBase' | 'tierLevel'>>;
   stripeFee?: StripeFeeConfig;
@@ -164,7 +166,7 @@ export interface ProfitEstimate {
  */
 export function estimateProfitability(opts: ProfitEstimateOptions): ProfitEstimate {
   const { orderAmountCents, rules, stripeFee } = opts;
-  const stripeFeeCents = calculateStripeFee(orderAmountCents, { stripeFee });
+  const stripeFeeCents = calculateStripeFee(orderAmountCents, { stripeFee }, opts.currency);
   const netBaseCents = orderAmountCents - stripeFeeCents;
 
   const tierBreakdown = rules.map((rule) => {
@@ -220,8 +222,12 @@ export interface ConfigLintOptions {
   /** 是否已注册 onProductRewardGrant hook（存在 PRODUCT 组件时必须为 true） */
   hasProductGrantHook?: boolean;
   stripeFee?: StripeFeeConfig;
-  /** 盈亏演算样本订单金额(cents)，默认 10000 = $100 */
+  /** 盈亏演算样本订单金额(最小货币单位)，默认 10000 = $100 / ¥100 */
   sampleOrderCents?: number;
+  /** 样本订单币种(usd / cny),默认 usd */
+  currency?: string;
+  /** 与引擎 CommissionConfig.maxTierLevels 保持一致,默认 3 */
+  maxTierLevels?: number;
 }
 
 export interface ConfigLintReport {
@@ -359,41 +365,65 @@ export function lintCommissionConfig(opts: ConfigLintOptions): ConfigLintReport 
   }
 
   // ── 按触发场景聚合检查（多级合计 / 最坏情况盈亏） ──
+  // 与引擎同口径:对每个「套餐 × 层级」只取 matchRule 会命中的那一条规则(套餐专属规则覆盖全局规则),
+  // 再对各套餐分别累加多级佣金 —— 不能把一个场景下的全部规则相加(那会把互斥的规则当成叠加,误报)。
+  const maxTierLevels = opts.maxTierLevels ?? 3;
+  const OTHER_PLAN = '\u0000other-plan';
+  const worstPercent = (c: RewardComponent): number => {
+    if (c.componentType !== 'CASH_PERCENT') return 0;
+    return c.valueMode === 'DYNAMIC'
+      ? Math.max(0, ...(c.dynamicConfig?.ladder ?? []).map((st) => st.value))
+      : (c.fixedValue ?? 0);
+  };
   const scopes = [...new Set(activeRules.map((r) => r.triggerScope))];
   for (const scope of scopes) {
     const scopeRules = activeRules.filter((r) => r.triggerScope === scope);
+    const planCandidates: string[] = [...new Set(scopeRules.map((r) => r.planKey).filter((k): k is string => k !== null))];
+    // 仅被全局规则覆盖的「其它套餐」
+    if (scopeRules.some((r) => r.planKey === null)) planCandidates.push(OTHER_PLAN);
+
+    let worstRateSum = 0;
+    let worstRatePlan = '';
+    let worstNet = Number.POSITIVE_INFINITY;
+    let worstNetPlan = '';
+    for (const plan of planCandidates) {
+      const picked: CommissionRuleRow[] = [];
+      for (let tier = 1; tier <= maxTierLevels; tier += 1) {
+        const rule = matchRule(scopeRules, { planKey: plan, triggerScope: scope, tierLevel: tier });
+        if (rule) picked.push(rule);
+      }
+      const rateSum = picked.reduce((sum, rule) => sum + rule.components.reduce((s, c) => s + worstPercent(c), 0), 0);
+      if (rateSum > worstRateSum) {
+        worstRateSum = rateSum;
+        worstRatePlan = plan;
+      }
+      const estimate = estimateProfitability({
+        orderAmountCents: sampleOrderCents,
+        currency: opts.currency,
+        rules: picked,
+        stripeFee,
+      });
+      if (estimate.platformNetCents < worstNet) {
+        worstNet = estimate.platformNetCents;
+        worstNetPlan = plan;
+      }
+    }
+    const label = (plan: string) => (plan === OTHER_PLAN ? '其它套餐(全局规则)' : `套餐 ${plan}`);
+
     // 多级佣金率合计 ≥ 100%（最坏情况：DYNAMIC 取最高档）
-    const rateSum = scopeRules.reduce((sum, rule) => {
-      return (
-        sum +
-        rule.components.reduce((s, c) => {
-          if (c.componentType !== 'CASH_PERCENT') return s;
-          const worst =
-            c.valueMode === 'DYNAMIC'
-              ? Math.max(0, ...(c.dynamicConfig?.ladder ?? []).map((st) => st.value))
-              : (c.fixedValue ?? 0);
-          return s + worst;
-        }, 0)
-      );
-    }, 0);
-    if (rateSum >= 1) {
+    if (worstRateSum >= 1) {
       issues.push({
         level: 'ERROR',
         code: 'RATE_SUM_GTE_100',
-        message: `${scope} 场景多级佣金率合计 ${(rateSum * 100).toFixed(0)}% ≥ 100%`,
+        message: `${scope} 场景 ${label(worstRatePlan)} 多级佣金率合计 ${(worstRateSum * 100).toFixed(0)}% ≥ 100%`,
       });
     }
     // 最坏情况（最高档 + 多级合计）盈亏为负 → 阻断（含 GROSS 计佣负利润）
-    const estimate = estimateProfitability({
-      orderAmountCents: sampleOrderCents,
-      rules: scopeRules,
-      stripeFee,
-    });
-    if (estimate.platformNetCents < 0) {
+    if (worstNet < 0) {
       issues.push({
         level: 'ERROR',
         code: 'NEGATIVE_PROFIT',
-        message: `${scope} 场景最坏情况下平台亏损 ${-estimate.platformNetCents} cents（样本订单 ${sampleOrderCents} cents）`,
+        message: `${scope} 场景 ${label(worstNetPlan)} 最坏情况下平台亏损 ${-worstNet} 最小货币单位（样本订单 ${sampleOrderCents}）`,
       });
     }
   }

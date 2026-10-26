@@ -1,472 +1,247 @@
 # GUI 应用集成指南
 
-本指南覆盖桌面应用（Electron/Tauri/Qt）和移动应用（React Native/Flutter）如何集成 Billing Kit。
+本指南覆盖桌面应用（Electron / Tauri / Qt）与移动应用（React Native / Flutter）如何接入 Billing Kit。Electron 有现成包,见 [`INTEGRATION-ELECTRON.md`](./INTEGRATION-ELECTRON.md);其它平台按下面的 **HTTP 契约 + 深链回跳** 自行实现。
 
 ---
 
 ## 核心原理
 
-GUI 应用通过 **localhost HTTP 服务 + 自定义 URL Scheme 回调** 完成支付流程：
+1. **后端部署在云端**(`@billing-kit/next` 或 `@billing-kit/express`),暴露标准端点。**Stripe 密钥只放后端,绝不打进客户端**。
+2. 客户端调用后端 `POST /api/billing/checkout`(`Content-Type: application/json`,带用户认证)拿到 Stripe Checkout 的 `url`,用**系统浏览器**(或 `SFSafariViewController` / Custom Tabs)打开。
+3. **Stripe 只接受 https 的回跳地址**——不能把 `success_url` 直接设成 `myapp://…`。正确做法:回跳到你网站上的一个 **https 中转页**,页面里执行 `location.href = 'myapp://billing/success?session_id=…'`,由系统拉起应用。
+4. 应用收到深链后,**不能仅凭深链认定支付成功**:调用后端 `POST /api/billing/sync`(服务端校验会话属于当前用户)并刷新 `GET /api/billing/me`,以后端权益为准。
 
-1. **后端启动 HTTP 服务**（Express/Next.js）提供 5 个标准端点
-2. **前端打开 WebView/浏览器** 访问 Stripe Checkout URL
-3. **支付完成后重定向** 到自定义协议（如 `myapp://billing/success?session_id=xxx`）
-4. **应用拦截协议** 解析参数，通知用户并刷新订阅状态
+```
+客户端 ──POST /checkout {planKey, successUrl, cancelUrl}──▶ 后端 ──▶ Stripe
+   ▲                                                                  │
+   │ myapp://billing/success?session_id=cs_…       用户在系统浏览器完成支付
+   └──────────  https 中转页(location.href = 深链)  ◀─────────────────┘
+客户端 ──POST /sync {sessionId}──▶ 后端      客户端 ──GET /me──▶ 权益
+```
+
+## 后端配置要点
+
+```ts
+// billing.config.ts
+urls: {
+  checkoutSuccess: `${APP_URL}/billing/success?session_id={CHECKOUT_SESSION_ID}`, // 网页端用
+  checkoutCancel: `${APP_URL}/pricing`,
+  portalReturn: `${APP_URL}/account`,
+  allowedRedirectOrigins: ['https://app.example.com'], // 中转页所在 origin(与上面同源可省略)
+},
+```
+
+客户端发起 checkout 时在 body 里带上 `successUrl` / `cancelUrl`(中转页地址,来源必须在白名单内,否则 400):
+
+```json
+POST /api/billing/checkout
+{ "planKey": "pro_monthly",
+  "successUrl": "https://app.example.com/billing/mobile-return?session_id={CHECKOUT_SESSION_ID}",
+  "cancelUrl": "https://app.example.com/billing/mobile-return" }
+```
+
+中转页(静态 HTML 即可):
+
+```html
+<script>
+  const id = new URLSearchParams(location.search).get('session_id');
+  location.href = id ? `myapp://billing/success?session_id=${encodeURIComponent(id)}` : 'myapp://billing/cancel';
+</script>
+```
+
+**认证**:原生客户端没有浏览器 Cookie,后端的 `resolveUser` 需识别客户端请求(推荐 `Authorization: Bearer <token>`)。
 
 ---
 
-## 1️⃣ Electron（已有适配器）
+## 1️⃣ Electron
 
-### 安装
-
-```bash
-pnpm add @billing-kit/electron @billing-kit/core stripe
-```
-
-### 主进程初始化
-
-```typescript
-// main.ts
-import { app, ipcMain } from 'electron';
-import { initBillingIpc, registerProtocolHandler } from '@billing-kit/electron';
-import Stripe from 'stripe';
-import Database from 'better-sqlite3';
-
-const stripe = new Stripe(process.env.STRIPE_SECRET_KEY!, { apiVersion: '2024-11-20.acacia' });
-const db = new Database('app.db');
-
-// 注册自定义协议拦截（必须在 app.ready 之前）
-app.setAsDefaultProtocolClient('myapp');
-
-app.whenReady().then(() => {
-  // 1. 注册协议处理器（拦截 myapp://billing/* 回调）
-  registerProtocolHandler('myapp');
-
-  // 2. 初始化 IPC（暴露 openCheckout/openPortal 给渲染进程）
-  initBillingIpc({
-    stripe,
-    db,
-    successUrl: 'myapp://billing/success?session_id={CHECKOUT_SESSION_ID}',
-    cancelUrl: 'myapp://billing/cancel',
-    plans: [
-      { key: 'pro_monthly', ref: { lookupKey: 'pro_monthly' }, name: 'Pro 月付', features: ['无限项目', '优先支持'] }
-    ]
-  });
-});
-```
-
-### 渲染进程调用
-
-```typescript
-// renderer.tsx
-import { useEffect, useState } from 'react';
-
-function BillingPage() {
-  const [status, setStatus] = useState<string>('');
-
-  useEffect(() => {
-    // 监听支付完成事件
-    window.electron.onBillingSuccess((sessionId: string) => {
-      setStatus('支付成功！正在同步订阅...');
-    });
-  }, []);
-
-  const handleSubscribe = async () => {
-    // 调用主进程打开 Stripe Checkout
-    await window.electron.openCheckout('pro_monthly');
-  };
-
-  return (
-    <div>
-      <button onClick={handleSubscribe}>订阅 Pro</button>
-      <p>{status}</p>
-    </div>
-  );
-}
-```
-
-### preload.ts 类型声明
-
-```typescript
-// preload.d.ts
-interface Window {
-  electron: {
-    openCheckout: (planKey: string) => Promise<void>;
-    openPortal: () => Promise<void>;
-    onBillingSuccess: (callback: (sessionId: string) => void) => void;
-  };
-}
-```
+使用 `@billing-kit/electron`:`initElectronBilling` / `openCheckout` / `openPortal` / `syncCheckout`,完整步骤见 [`INTEGRATION-ELECTRON.md`](./INTEGRATION-ELECTRON.md)。
 
 ---
 
-## 2️⃣ Tauri（原生桌面应用）
+## 2️⃣ Tauri
 
-### 后端（Rust + localhost HTTP）
-
-```toml
-# Cargo.toml
-[dependencies]
-tauri = "2.0"
-axum = "0.7"
-```
-
-```rust
-// src-tauri/src/main.rs
-use tauri::Manager;
-
-#[tauri::command]
-async fn open_checkout(plan_key: String) -> Result<(), String> {
-    let url = format!("http://localhost:3000/api/billing/checkout?plan={}", plan_key);
-    open::that(url).map_err(|e| e.to_string())?;
-    Ok(())
-}
-
-fn main() {
-    // 注册自定义协议
-    tauri::Builder::default()
-        .plugin(tauri_plugin_deep_link::init())
-        .setup(|app| {
-            let handle = app.handle();
-            tauri_plugin_deep_link::register("myapp", move |request| {
-                if request.starts_with("myapp://billing/success") {
-                    // 解析 session_id 参数
-                    handle.emit_all("billing:success", request).ok();
-                }
-            });
-            Ok(())
-        })
-        .invoke_handler(tauri::generate_handler![open_checkout])
-        .run(tauri::generate_context!())
-        .expect("error running tauri app");
-}
-```
-
-### 前端（任意框架）
+Tauri 没有现成包。用 Rust 或前端 `fetch` 调后端契约,再用 deep-link 插件接收回跳:
 
 ```typescript
-// React/Vue/Svelte 示例
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
+import { open } from '@tauri-apps/plugin-shell';
 
-// 订阅支付成功事件
-listen<string>('billing:success', (event) => {
-  const url = new URL(event.payload);
+async function subscribe(planKey: string) {
+  const res = await fetch('https://api.example.com/api/billing/checkout', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    body: JSON.stringify({
+      planKey,
+      successUrl: 'https://app.example.com/billing/desktop-return?session_id={CHECKOUT_SESSION_ID}',
+      cancelUrl: 'https://app.example.com/billing/desktop-return',
+    }),
+  });
+  const { url } = await res.json();
+  await open(url); // 系统浏览器
+}
+
+// tauri-plugin-deep-link 把 myapp://… 转成前端事件
+await listen<string>('deep-link', async (e) => {
+  const url = new URL(e.payload);
   const sessionId = url.searchParams.get('session_id');
-  console.log('支付成功:', sessionId);
+  if (url.host === 'billing' && url.pathname === '/success' && sessionId?.startsWith('cs_')) {
+    await fetch('https://api.example.com/api/billing/sync', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ sessionId }),
+    });
+    // 然后 GET /me 刷新权益
+  }
 });
-
-// 打开支付页面
-async function subscribe() {
-  await invoke('open_checkout', { planKey: 'pro_monthly' });
-}
 ```
+
+在 `tauri.conf.json` 里为插件配置 `myapp` scheme(参考 tauri-plugin-deep-link 文档)。
 
 ---
 
-## 3️⃣ Qt/C++（原生桌面）
+## 3️⃣ Qt / C++
 
-### 启动 localhost 服务（Node.js Express）
-
-```cpp
-// billing_manager.cpp
-#include <QProcess>
-#include <QDesktopServices>
-#include <QUrl>
-
-class BillingManager : public QObject {
-  Q_OBJECT
-private:
-  QProcess* serverProcess;
-
-public:
-  BillingManager() {
-    // 启动 Node.js 后端
-    serverProcess = new QProcess(this);
-    serverProcess->start("node", QStringList() << "billing-server.js");
-  }
-
-  void openCheckout(const QString& planKey) {
-    QString url = QString("http://localhost:3000/api/billing/checkout?plan=%1").arg(planKey);
-    QDesktopServices::openUrl(QUrl(url));
-  }
-
-  ~BillingManager() {
-    serverProcess->terminate();
-  }
-};
-```
-
-### 注册自定义协议
-
-```cpp
-// main.cpp
-#include <QApplication>
-#include <QUrl>
-
-int main(int argc, char *argv[]) {
-  QApplication app(argc, argv);
-  
-  // 注册协议处理器
-  QDesktopServices::setUrlHandler("myapp", &app, "handleCustomUrl");
-  
-  // 检查启动参数（支持从协议唤起）
-  if (argc > 1) {
-    QString arg = argv[1];
-    if (arg.startsWith("myapp://billing/success")) {
-      QUrl url(arg);
-      QString sessionId = QUrlQuery(url).queryItemValue("session_id");
-      // 触发支付成功信号
-      emit app.billingSuccess(sessionId);
-    }
-  }
-  
-  return app.exec();
-}
-```
+用 `QNetworkAccessManager` 调后端 `POST /checkout`(JSON)拿到 `url`,`QDesktopServices::openUrl` 打开;通过平台各自的方式注册 `myapp://`(Windows 注册表 / macOS Info.plist / Linux `.desktop` 的 `x-scheme-handler`),启动参数或单实例消息里收到深链后,同样调 `POST /sync` 再 `GET /me`。
 
 ---
 
-## 4️⃣ React Native（移动应用）
+## 4️⃣ React Native
 
-### 安装
+推荐用系统浏览器 + 深链,而不是内嵌 WebView(部分支付方式 / 3DS 在 WebView 里体验差):
 
-```bash
-npm install react-native-webview react-native-url-polyfill
+```typescript
+import { Linking } from 'react-native';
+
+export async function subscribe(planKey: string) {
+  const res = await fetch('https://api.example.com/api/billing/checkout', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+    body: JSON.stringify({
+      planKey,
+      successUrl: 'https://app.example.com/billing/mobile-return?session_id={CHECKOUT_SESSION_ID}',
+      cancelUrl: 'https://app.example.com/billing/mobile-return',
+    }),
+  });
+  const { url } = await res.json();
+  await Linking.openURL(url);
+}
+
+// RN 自带的 URL 实现不完整(searchParams 等),需要 `react-native-url-polyfill`:import 'react-native-url-polyfill/auto';
+async function handleBillingLink(url: string) {
+  const u = new URL(url);
+  const sessionId = u.searchParams.get('session_id');
+  if (u.host === 'billing' && u.pathname === '/success' && sessionId?.startsWith('cs_')) {
+    await fetch('https://api.example.com/api/billing/sync', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ sessionId }),
+    });
+    // 刷新 GET /me
+  }
+}
+
+// 应用在后台时收到的深链
+Linking.addEventListener('url', ({ url }) => void handleBillingLink(url));
+// 冷启动:应用是被深链拉起的，addEventListener 收不到这一条，要主动取启动 URL
+Linking.getInitialURL().then((url) => url && handleBillingLink(url));
 ```
 
-### 配置自定义协议
+注册 scheme:
 
 ```xml
 <!-- android/app/src/main/AndroidManifest.xml -->
-<activity android:name=".MainActivity">
-  <intent-filter>
-    <action android:name="android.intent.action.VIEW" />
-    <category android:name="android.intent.category.DEFAULT" />
-    <category android:name="android.intent.category.BROWSABLE" />
-    <data android:scheme="myapp" android:host="billing" />
-  </intent-filter>
-</activity>
+<intent-filter>
+  <action android:name="android.intent.action.VIEW" />
+  <category android:name="android.intent.category.DEFAULT" />
+  <category android:name="android.intent.category.BROWSABLE" />
+  <data android:scheme="myapp" android:host="billing" />
+</intent-filter>
 ```
-
 ```xml
 <!-- ios/YourApp/Info.plist -->
 <key>CFBundleURLTypes</key>
-<array>
-  <dict>
-    <key>CFBundleURLSchemes</key>
-    <array>
-      <string>myapp</string>
-    </array>
-  </dict>
-</array>
+<array><dict><key>CFBundleURLSchemes</key><array><string>myapp</string></array></dict></array>
 ```
 
-### 实现支付页面
-
-```typescript
-// BillingScreen.tsx
-import React, { useRef } from 'react';
-import { WebView } from 'react-native-webview';
-import { Linking } from 'react-native';
-
-export function BillingScreen({ planKey }: { planKey: string }) {
-  const webviewRef = useRef<WebView>(null);
-  const checkoutUrl = `https://your-server.com/api/billing/checkout?plan=${planKey}`;
-
-  const handleNavigationStateChange = (navState: any) => {
-    const { url } = navState;
-    
-    // 拦截自定义协议
-    if (url.startsWith('myapp://billing/success')) {
-      const urlObj = new URL(url);
-      const sessionId = urlObj.searchParams.get('session_id');
-      
-      // 通知后端验证支付
-      fetch(`https://your-server.com/api/billing/verify?session_id=${sessionId}`)
-        .then(() => {
-          Alert.alert('成功', '订阅已激活！');
-          navigation.goBack();
-        });
-      
-      return false; // 阻止 WebView 导航
-    }
-    
-    return true;
-  };
-
-  return (
-    <WebView
-      ref={webviewRef}
-      source={{ uri: checkoutUrl }}
-      onNavigationStateChange={handleNavigationStateChange}
-      onShouldStartLoadWithRequest={(request) => {
-        // iOS 拦截自定义协议
-        if (request.url.startsWith('myapp://')) {
-          Linking.openURL(request.url);
-          return false;
-        }
-        return true;
-      }}
-    />
-  );
-}
-```
+> 应用商店规则:数字商品/订阅走 Apple / Google 的内购规则,请先确认你的业务是否允许使用 Stripe(例如实体服务、企业/Web 账号体系外购买等);本套件不替你判断合规性。
 
 ---
 
-## 5️⃣ Flutter（跨平台）
-
-### 安装依赖
-
-```yaml
-# pubspec.yaml
-dependencies:
-  webview_flutter: ^4.0.0
-  uni_links: ^0.5.1
-  url_launcher: ^6.1.0
-```
-
-### 配置自定义协议（同 React Native）
-
-### 实现支付页面
+## 5️⃣ Flutter
 
 ```dart
-// billing_page.dart
-import 'package:flutter/material.dart';
-import 'package:webview_flutter/webview_flutter.dart';
-import 'package:uni_links/uni_links.dart';
+import 'package:app_links/app_links.dart';
+import 'package:http/http.dart' as http;
+import 'package:url_launcher/url_launcher.dart';
+import 'dart:convert';
 
-class BillingPage extends StatefulWidget {
-  final String planKey;
-  const BillingPage({required this.planKey});
-
-  @override
-  State<BillingPage> createState() => _BillingPageState();
+Future<void> subscribe(String planKey) async {
+  final res = await http.post(
+    Uri.parse('https://api.example.com/api/billing/checkout'),
+    headers: {'Content-Type': 'application/json', 'Authorization': 'Bearer $token'},
+    body: jsonEncode({
+      'planKey': planKey,
+      'successUrl': 'https://app.example.com/billing/mobile-return?session_id={CHECKOUT_SESSION_ID}',
+      'cancelUrl': 'https://app.example.com/billing/mobile-return',
+    }),
+  );
+  final url = jsonDecode(res.body)['url'] as String;
+  await launchUrl(Uri.parse(url), mode: LaunchMode.externalApplication);
 }
 
-class _BillingPageState extends State<BillingPage> {
-  late final WebViewController _controller;
-
-  @override
-  void initState() {
-    super.initState();
-    
-    // 监听自定义协议
-    uriLinkStream.listen((Uri? uri) {
-      if (uri?.scheme == 'myapp' && uri?.host == 'billing') {
-        if (uri?.pathSegments.first == 'success') {
-          final sessionId = uri?.queryParameters['session_id'];
-          _handlePaymentSuccess(sessionId);
-        }
-      }
-    });
-
-    _controller = WebViewController()
-      ..setJavaScriptMode(JavaScriptMode.unrestricted)
-      ..setNavigationDelegate(NavigationDelegate(
-        onNavigationRequest: (NavigationRequest request) {
-          if (request.url.startsWith('myapp://')) {
-            // 拦截自定义协议
-            return NavigationDecision.prevent;
-          }
-          return NavigationDecision.navigate;
-        },
-      ))
-      ..loadRequest(Uri.parse('https://your-server.com/api/billing/checkout?plan=${widget.planKey}'));
-  }
-
-  void _handlePaymentSuccess(String? sessionId) {
-    Navigator.pop(context);
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text('订阅成功！')),
+Future<void> handleBillingLink(Uri uri) async {
+  final sessionId = uri.queryParameters['session_id'];
+  if (uri.scheme == 'myapp' && uri.host == 'billing' && uri.path == '/success' && (sessionId?.startsWith('cs_') ?? false)) {
+    await http.post(
+      Uri.parse('https://api.example.com/api/billing/sync'),
+      headers: {'Content-Type': 'application/json', 'Authorization': 'Bearer $token'},
+      body: jsonEncode({'sessionId': sessionId}),
     );
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: AppBar(title: Text('订阅')),
-      body: WebViewWidget(controller: _controller),
-    );
+    // 刷新 GET /me
   }
 }
+
+// 监听深链(app_links):应用已在运行时收到的链接
+AppLinks().uriLinkStream.listen(handleBillingLink);
+// 冷启动:应用是被深链拉起的，stream 收不到这一条，要主动取初始链接
+AppLinks().getInitialLink().then((uri) { if (uri != null) handleBillingLink(uri); });
 ```
 
 ---
 
-## 📋 通用 URL Scheme 设计规范
+## 📋 通用深链设计
 
-所有平台统一使用以下 URL 格式：
-
-| 场景 | URL 格式 | 说明 |
-|------|----------|------|
-| 支付成功 | `myapp://billing/success?session_id={CHECKOUT_SESSION_ID}` | Stripe 自动替换 `{CHECKOUT_SESSION_ID}` |
-| 支付取消 | `myapp://billing/cancel` | 用户点击返回 |
-| 管理订阅完成 | `myapp://billing/portal` | 从 Customer Portal 返回 |
-
-### 后端配置示例
-
-```typescript
-// billing.config.ts
-export const billingConfig = {
-  successUrl: 'myapp://billing/success?session_id={CHECKOUT_SESSION_ID}',
-  cancelUrl: 'myapp://billing/cancel',
-  // ...
-};
-```
-
----
+| 场景 | 深链 | 说明 |
+|------|------|------|
+| 支付成功 | `myapp://billing/success?session_id=cs_…` | 由 https 中转页拉起 |
+| 支付取消 | `myapp://billing/cancel` | 同上 |
 
 ## 🔐 安全建议
 
-1. **验证回调真实性**：收到 `success` 回调后，必须调用后端 API 验证 `session_id`，不能仅凭前端回调判断支付成功
-2. **HTTPS 强制**：生产环境的 HTTP 服务必须启用 HTTPS（localhost 开发除外）
-3. **协议域名限制**：自定义协议仅接受特定域名回调（防止钓鱼）
-
-```typescript
-// 验证回调来源
-function isValidCallback(url: string): boolean {
-  return url.startsWith('myapp://billing/') || 
-         url.startsWith('https://checkout.stripe.com/');
-}
-```
-
----
+1. **不要信任深链**:任何网页 / 本地程序都能触发 `myapp://…`。只放行形如 `cs_…` 的 session id,并以后端 `POST /sync` + `GET /me` 的结果为准。
+2. **Stripe 密钥只在后端**;客户端只持有用户登录凭证。
+3. **回跳白名单**:后端只接受白名单 origin 的 `successUrl` / `cancelUrl`,防开放重定向。
+4. **HTTPS**:生产环境后端必须启用 HTTPS(localhost 开发除外)。
 
 ## 调试技巧
 
-### 测试自定义协议
-
 ```bash
-# macOS/Linux
-open "myapp://billing/success?session_id=cs_test_123"
+# 测试深链
+open "myapp://billing/success?session_id=cs_test_123"                                   # macOS
+start myapp://billing/success?session_id=cs_test_123                                    # Windows
+adb shell am start -a android.intent.action.VIEW -d "myapp://billing/success?session_id=cs_test_123"   # Android
+xcrun simctl openurl booted "myapp://billing/success?session_id=cs_test_123"            # iOS 模拟器
 
-# Windows
-start myapp://billing/success?session_id=cs_test_123
-
-# Android (adb)
-adb shell am start -a android.intent.action.VIEW -d "myapp://billing/success?session_id=cs_test_123"
-
-# iOS (xcrun)
-xcrun simctl openurl booted "myapp://billing/success?session_id=cs_test_123"
-```
-
-### 查看 Stripe Webhook 日志
-
-```bash
+# 本地转发 webhook
 stripe listen --forward-to localhost:3000/api/billing/webhook
 ```
 
----
-
 ## 常见问题
 
-**Q: 支付完成后回调没触发？**  
-A: 检查自定义协议是否正确注册（需要在应用启动前注册），查看系统日志确认协议是否被拦截。
+**Q: 支付完成后没回到应用?**
+A: 依次检查:① `successUrl` 的 origin 是否在后端 `allowedRedirectOrigins`(否则 checkout 阶段就 400);② 中转页是否真的执行了 `location.href = 'myapp://…'`;③ scheme 是否注册成功;④ 浏览器是否拦截了跳转(需要用户确认「打开应用」)。
 
-**Q: WebView 打不开 Stripe 页面？**  
-A: 确保启用 JavaScript 模式，检查网络权限配置（Android 需要 `INTERNET` 权限）。
-
-**Q: 如何在开发环境测试？**  
-A: 使用 `stripe listen` 转发 webhook 到 localhost，并用上述命令手动触发协议回调。
+**Q: `sync` 返回 403?**
+A: 该 Checkout 会话不属于当前认证用户——确认客户端发起 checkout 与调用 sync 用的是同一个用户凭证。

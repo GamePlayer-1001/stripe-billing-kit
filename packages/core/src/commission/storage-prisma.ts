@@ -58,17 +58,21 @@ export function prismaCommissionStorage(prisma: PrismaCommissionLike): Commissio
     },
 
     async insertRelationship(row) {
-      await prisma.referralRelationship.create({
-        data: {
-          id: row.id,
-          referrerUserId: row.referrerUserId,
-          refereeUserId: row.refereeUserId,
-          originalCode: row.originalCode,
-          status: row.status,
-          createdAt: row.createdAt,
-          activatedAt: row.activatedAt,
-          metadata: (row.metadata ?? undefined) as object | undefined,
-        },
+      // (referrer, referee) 唯一:换绑 A→B→A 时旧的 A 关系行还在(EXPIRED),这里复用它而不是插入报唯一键冲突
+      const data = {
+        id: row.id,
+        referrerUserId: row.referrerUserId,
+        refereeUserId: row.refereeUserId,
+        originalCode: row.originalCode,
+        status: row.status,
+        createdAt: row.createdAt,
+        activatedAt: row.activatedAt,
+        metadata: (row.metadata ?? undefined) as object | undefined,
+      };
+      await prisma.referralRelationship.upsert({
+        where: { referrerUserId_refereeUserId: { referrerUserId: row.referrerUserId, refereeUserId: row.refereeUserId } },
+        create: data,
+        update: data,
       });
     },
 
@@ -111,8 +115,9 @@ export function prismaCommissionStorage(prisma: PrismaCommissionLike): Commissio
     },
 
     async countMonthlyConversions(referrerUserId, monthStart) {
-      return prisma.commission.count({
-        where: { referrerUserId, createdAt: { gte: monthStart } },
+      // 转化 = 本月被激活(首付成功)的推荐关系;不是佣金行数
+      return prisma.referralRelationship.count({
+        where: { referrerUserId, status: 'ACTIVE', activatedAt: { gte: monthStart } },
       });
     },
 
@@ -145,6 +150,14 @@ export function prismaCommissionStorage(prisma: PrismaCommissionLike): Commissio
         take: limit,
         skip: offset,
       });
+    },
+
+    async setCommissionGrantStatus(commissionId, from, to) {
+      const result = await prisma.commission.updateMany({
+        where: { id: commissionId, grantStatus: { in: from } },
+        data: { grantStatus: to },
+      });
+      return result.count > 0;
     },
 
     async markCommissionsRefunded(orderId) {
@@ -270,32 +283,35 @@ export function prismaCommissionStorage(prisma: PrismaCommissionLike): Commissio
     },
 
     async replaceRules(programId, rules) {
-      // 回滚应用快照:整体替换该 program 的规则(建议产品侧在事务内调用)
-      await prisma.commissionRule.deleteMany({ where: { programId } });
+      // 回滚应用快照。不能先删后建:两步之间的 webhook 会读到空规则集 → NO_MATCHING_RULE → 佣金丢失。
+      // 先 upsert 快照里的规则,再停用「不在快照里」的规则(不删,保留历史)。
       for (const r of rules) {
-        await prisma.commissionRule.create({
-          data: {
-            id: r.id,
-            programId: r.programId,
-            planKey: r.planKey,
-            triggerScope: r.triggerScope,
-            tierLevel: r.tierLevel,
-            components: r.components as unknown as object,
-            commissionBase: r.commissionBase,
-            platformFeeHandlingMode: r.platformFeeHandlingMode,
-            holdPeriodDays: r.holdPeriodDays,
-            autoApproveUnderCents: r.autoApproveUnderCents,
-            requireReviewOverCents: r.requireReviewOverCents,
-            isActive: r.isActive,
-            priority: r.priority,
-          },
-        });
+        const data = {
+          id: r.id,
+          programId: r.programId,
+          planKey: r.planKey,
+          triggerScope: r.triggerScope,
+          tierLevel: r.tierLevel,
+          components: r.components as unknown as object,
+          commissionBase: r.commissionBase,
+          platformFeeHandlingMode: r.platformFeeHandlingMode,
+          holdPeriodDays: r.holdPeriodDays,
+          autoApproveUnderCents: r.autoApproveUnderCents,
+          requireReviewOverCents: r.requireReviewOverCents,
+          isActive: r.isActive,
+          priority: r.priority,
+        };
+        await prisma.commissionRule.upsert({ where: { id: r.id }, create: data, update: data });
       }
+      await prisma.commissionRule.updateMany({
+        where: { programId, isActive: true, id: { notIn: rules.map((r) => r.id) } },
+        data: { isActive: false },
+      });
     },
 
     async getReferralStats(referrerUserId, opts) {
       const now = new Date();
-      const monthStart = opts?.monthStart ?? new Date(now.getFullYear(), now.getMonth(), 1);
+      const monthStart = opts?.monthStart ?? new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
       const [code, activeRelationships, total, pending, paidThisMonth] = await Promise.all([
         prisma.referralCode.findUnique({ where: { userId: referrerUserId } }),
         prisma.referralRelationship.count({
@@ -309,8 +325,8 @@ export function prismaCommissionStorage(prisma: PrismaCommissionLike): Commissio
           where: { referrerUserId, status: { in: ['PENDING', 'APPROVED'] } },
           _sum: { amount: true },
         }),
-        prisma.commission.aggregate({
-          where: { referrerUserId, status: 'PAID', createdAt: { gte: monthStart } },
+        prisma.payout.aggregate({
+          where: { referrerUserId, status: 'SUCCEEDED', settledAt: { gte: monthStart } },
           _sum: { amount: true },
         }),
       ]);
@@ -356,9 +372,9 @@ export function prismaCommissionStorage(prisma: PrismaCommissionLike): Commissio
       return prisma.payout.findUnique({ where: { id: payoutId } });
     },
 
-    async updatePayoutStatus(payoutId, patch) {
-      await prisma.payout.updateMany({
-        where: { id: payoutId },
+    async updatePayoutStatus(payoutId, patch, expectedFrom) {
+      const result = await prisma.payout.updateMany({
+        where: { id: payoutId, ...(expectedFrom?.length ? { status: { in: expectedFrom } } : {}) },
         data: {
           status: patch.status,
           ...(patch.providerTransactionId != null ? { providerTransactionId: patch.providerTransactionId } : {}),
@@ -367,6 +383,7 @@ export function prismaCommissionStorage(prisma: PrismaCommissionLike): Commissio
           ...(patch.settledAt ? { settledAt: patch.settledAt } : {}),
         },
       });
+      return result.count > 0;
     },
 
     async listPayouts(opts) {

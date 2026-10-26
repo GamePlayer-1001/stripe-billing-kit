@@ -1,5 +1,6 @@
 -- Stripe Billing Kit 建表模板 (MySQL 8.0+)
--- 4 张表全部以 billing_ 前缀隔离，不与产品业务表冲突。
+-- 核心 4 张表以 billing_ 前缀隔离；佣金模块 8 张表（可选）无前缀，冲突时请改名并在 Prisma 里 @@map。
+-- MySQL 没有内置 SQL 存储适配器：请通过 Prisma（provider = "mysql"）使用 prismaStorage。
 -- 执行方式：mysql -u 用户名 -p 数据库名 < mysql.sql
 
 CREATE TABLE IF NOT EXISTS billing_customers (
@@ -30,23 +31,32 @@ CREATE TABLE IF NOT EXISTS billing_purchases (
   stripe_session_id VARCHAR(255) NOT NULL,
   user_id           VARCHAR(255) NOT NULL,
   plan_key          VARCHAR(255) NOT NULL,
-  amount_total      INT          NOT NULL COMMENT '单位为分（cents）',
+  amount_total      INT          NOT NULL COMMENT '最小货币单位（USD 美分 / CNY 分）',
   currency          VARCHAR(8)   NOT NULL,
-  purchased_at      DATETIME(3)  NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+  purchased_at      DATETIME(3)  NOT NULL DEFAULT CURRENT_TIMESTAMP(3) COMMENT 'daily 有效期起点',
+  metadata          JSON         NOT NULL,
+  status            VARCHAR(16)  NOT NULL DEFAULT 'paid' COMMENT 'paid / refunded / disputed',
+  payment_intent_id VARCHAR(255) NULL,
+  quantity          INT          NOT NULL DEFAULT 1,
+  credits_total     INT          NOT NULL DEFAULT 0,
+  credits_used      INT          NOT NULL DEFAULT 0,
   PRIMARY KEY (stripe_session_id),
-  KEY idx_billing_purchases_user (user_id)
+  KEY idx_billing_purchases_user (user_id),
+  KEY idx_billing_purchases_pi (payment_intent_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- webhook 幂等表：event.id 唯一约束是防重复处理的原子锁
 CREATE TABLE IF NOT EXISTS billing_events (
   stripe_event_id VARCHAR(255) NOT NULL,
   type            VARCHAR(128) NOT NULL,
+  status          VARCHAR(16)  NOT NULL DEFAULT 'processed' COMMENT 'processing / processed',
+  claimed_at      DATETIME(3)  NULL,
   processed_at    DATETIME(3)  NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
   PRIMARY KEY (stripe_event_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- ══════════════════════════════════════════════════════
--- 佣金模块（可选：未启用 commission 时无需建以下 4 张表）
+-- 佣金模块（可选：未启用 commission 时无需建以下 8 张表）
 -- 搭配 prismaCommissionStorage（Prisma on MySQL）使用
 -- ══════════════════════════════════════════════════════
 

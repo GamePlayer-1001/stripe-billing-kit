@@ -13,8 +13,41 @@
 2. 开发阶段先用 **Sandbox**:左上角账户切换器 → Sandboxes → Create sandbox(每个 account 最多 5 个)。
    - Sandbox 有独立 API keys,数据与正式环境完全隔离,可随便折腾。
 3. 拿密钥:**Developers → API keys**,记录:
-   - `Publishable key`(pk_ 开头)
-   - `Secret key`(sk_ 开头,点 Reveal;**只在交接时传一次,不要存聊天记录里**)
+   - `Secret key`(sk_ 开头,点 Reveal;**只在交接时传一次,不要存聊天记录里**)——或下面 1.1 的 Restricted Key(rk_ 开头)
+   - `Publishable key`(pk_ 开头)——**可选**:本套件走 Stripe 托管 Checkout,只有前端要用 Stripe.js / Elements 时才需要
+
+> 币种:套件当前支持 **USD** 与 **CNY**(均为 2 位小数)。建 Price 时选这两种之一;可变额度包(`credit_variable`)的币种在 `billing.config.ts` 里单独指定。
+
+### 1.1 使用 Restricted Key(rk_,推荐线上使用,也便于联调测试)
+
+标准 Secret Key 拥有账户全部权限;Restricted Key 只放行勾选的资源,泄露后的损失面小得多。套件完整支持 `rk_test_` / `rk_live_`:
+
+**创建**:Developers → API keys → **Create restricted key** → 按下表勾选 → 命名(如 `billing-kit-sandbox`)。
+
+| Dashboard 资源 | 权限 | 套件用在哪 | 何时必需 |
+|---|---|---|---|
+| Customers | **Write** | 建 customer、读取 customer(webhook 反查用户) | 始终 |
+| Checkout Sessions | **Write** | 创建会话;`reconcile` 回扫、`sync` 读取 | 始终 |
+| Prices | Read | 目录与 checkout 解析 lookup_key | 始终 |
+| Products | Read | 目录展示(含 credit_variable 的产品) | 始终 |
+| Subscriptions | Read | `syncStripeToDb` 同步订阅 | 含订阅类套餐 |
+| Customer portal | **Write** | 创建 Portal 会话 | 含订阅类套餐 |
+| Billing meters / Meter events | Read / **Write** | `getMeterUsage` / `reportUsage` | 含 `metered` 套餐 |
+| Invoices | Read | 佣金:计算账期序号 | 启用佣金且含订阅类套餐 |
+| Charges and Refunds | Read | 佣金:退款 / 争议追回时回查 charge | 启用佣金 |
+| Transfers / Connected accounts | **Write** / Read | Stripe Connect 打款 | 佣金用 `StripeConnectProvider` |
+| PaymentIntents / Disputes | Read | 迟到处理(webhook 故障恢复后事件乱序)时回查支付 / 争议的最新状态，避免把已退款的购买记成已付 | 可选；没有权限只是少一层保护，不影响主流程 |
+
+> Dashboard 的资源名称与分组以当前界面为准。**权限不足时套件不会静默失败**:HTTP 层返回 502,message 里带 Stripe 给出的缺失权限提示;也可以在联调时直接自检:
+>
+> ```ts
+> import { checkStripePermissions } from '@billing-kit/core';
+> const report = await checkStripePermissions(billingConfig);
+> // { ok, keyType: 'restricted', checks: [{ resource, required, ok, error? }], requiredWrites: [...] }
+> ```
+>
+> 读权限会被逐项探测;写权限无法在不产生副作用的前提下探测,`requiredWrites` 列出了当前配置下还需要你在 Dashboard 里确认勾选的写权限。
+> Webhook 验签用的 `whsec_` 与 API Key 类型无关,Restricted Key 不影响 webhook。
 
 ## 2. 建商品与价格(每个套餐做一次,约 5 分钟)
 
@@ -52,15 +85,36 @@
 
 ```
 checkout.session.completed
+checkout.session.async_payment_succeeded
+checkout.session.async_payment_failed
 customer.subscription.created
 customer.subscription.updated
 customer.subscription.deleted
+customer.subscription.paused
+customer.subscription.resumed
 invoice.paid
 invoice.payment_failed
 price.created
 price.updated
 product.updated
+charge.refunded
+charge.dispute.created
+charge.dispute.closed
 ```
+
+共 **16 个**。为什么一个都不能少:
+
+| 事件 | 缺了会怎样 |
+|---|---|
+| `checkout.session.completed` | 付款后不开通权益 |
+| `checkout.session.async_payment_succeeded` / `_failed` | 银行转账 / 借记等**延迟支付**方式:`completed` 时资金尚未到账,套件会等 `succeeded` 才开通;缺了这些用户付了钱也永远不开通 |
+| `customer.subscription.*`(含 paused / resumed) | 订阅状态(升降级 / 暂停 / 取消)不同步 |
+| `invoice.paid` / `invoice.payment_failed` | 续费 / 扣款失败不同步;**启用佣金时 `invoice.paid` 还是订阅类佣金(首付 / 续费 / 按量)的触发源** |
+| `price.*` / `product.updated` | 改价后目录缓存不失效 |
+| `charge.refunded` | 买断 / 额度包全额退款后**不会撤销权益**;启用佣金时不会追回佣金 |
+| `charge.dispute.created` / `.closed` | 拒付争议期间不会冻结权益 / 佣金,胜诉后不会恢复权益 |
+
+> 启用佣金模块 + Stripe Connect 打款时,再加一个:`transfer.reversed`(打款被冲回 → 佣金回滚为可再次结算)。
 
 3. 创建后,点开 endpoint 页面,复制 **Signing secret**(whsec_ 开头)。
 
@@ -92,7 +146,8 @@ Stripe 的 Price 金额创建后不可修改,正确姿势是「新建价格 + �
 1. 进入该 Product → **Add another price**,填新金额。
 2. 新 Price 的 Advanced → Lookup key 填**同一个 key**,并勾选 **Transfer lookup key from existing price**(原子转移)。
 3. 旧 Price 点 **Archive**(存量订阅不受影响,继续按旧价扣款;只影响新购)。
-4. 完成。前端最迟 10 分钟内自动展示新价(webhook 生效时通常几秒内)。
+4. 完成。目录缓存的失效有三层兜底:收到 `price.*` webhook 立即失效(单实例几秒内);服务端缓存 TTL 默认 10 分钟;前端 `usePlans` 默认每 5 分钟轮询。
+   > Serverless / 多实例部署时,webhook 只会让**收到它的那个实例**的缓存失效,其余实例靠 TTL(最长 10 分钟)+ 前端轮询(最长再 5 分钟)——最坏约 15 分钟生效。**checkout 创建会话时永远实时读取 Stripe 价格**,所以用户实际被扣的永远是最新价格,过期的只是展示。
 
 > ⚠️ 不要用「Archive 旧价 → 新建同名 key」的顺序手工操作,中间会有空窗;必须用 Transfer 选项。
 
@@ -114,7 +169,10 @@ Stripe 的 Price 金额创建后不可修改,正确姿势是「新建价格 + �
 
 ### 5.5 退款
 
-Dashboard → Payments → 找到该笔 → Refund。订阅退款不自动取消订阅,如需取消到 Subscriptions 里操作(webhook 会自动同步到产品)。
+Dashboard → Payments → 找到该笔 → Refund。
+- **买断 / 额度包 / 日通行证**:**全额**退款后(`charge.refunded`)对应权益自动撤销;部分退款不撤销,由你自行裁量。
+- **订阅**:退款不自动取消订阅,如需取消到 Subscriptions 里操作(webhook 会自动同步到产品)。
+- 启用佣金时,全额退款会自动追回未打款的佣金;已打款的需人工追回(接口会在日志里列出)。
 
 ## 6. 安全红线
 

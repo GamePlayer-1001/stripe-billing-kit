@@ -18,10 +18,34 @@ export function provideBillingConfig(config: BillingClientConfig = {}) {
   return resolved;
 }
 
+/** 未调用 provideBillingConfig 时使用默认值(与 React 的 BillingProvider 行为一致:挂载点非 /api/billing 才需要配置) */
+const DEFAULT_CONFIG: Required<BillingClientConfig> = { basePath: '/api/billing', refetchInterval: 300000 };
+
 export function useBillingConfig(): Required<BillingClientConfig> {
-  const config = inject(BillingConfigKey);
-  if (!config) {
-    throw new Error('useBillingConfig 必须在 provideBillingConfig 内部调用');
+  return inject(BillingConfigKey, DEFAULT_CONFIG);
+}
+
+/** 后端返回非 2xx 时抛出:带 HTTP 状态码与 core 的错误码(unauthorized / already_subscribed / trial_used …) */
+export class BillingApiError extends Error {
+  readonly status: number;
+  readonly code: string | undefined;
+  constructor(message: string, status: number, code?: string) {
+    super(message);
+    this.name = 'BillingApiError';
+    this.status = status;
+    this.code = code;
   }
-  return config;
+}
+
+export async function billingFetch<T>(basePath: string, path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(`${basePath}/${path}`, {
+    credentials: 'same-origin',
+    ...init,
+    headers: { 'content-type': 'application/json', ...(init?.headers ?? {}) },
+  });
+  if (!res.ok) {
+    const body = (await res.json().catch(() => ({}))) as { message?: string; error?: string };
+    throw new BillingApiError(body.message ?? body.error ?? `billing 请求失败(${res.status})`, res.status, body.error);
+  }
+  return (await res.json()) as T;
 }

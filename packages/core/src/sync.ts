@@ -1,20 +1,10 @@
 import type Stripe from 'stripe';
 import type { BillingContext } from './config.js';
 import { resolveUserByCustomerId } from './customers.js';
-import { BillingError } from './errors.js';
-
-/** price → planKey 反查:优先 lookup_key,其次 price_id,最后 subscription metadata 兜底 */
-function resolvePlanKey(ctx: BillingContext, price: Stripe.Price | undefined, metadataPlanKey?: string): string | null {
-  if (price) {
-    for (const plan of ctx.config.plans) {
-      const ref = plan.ref as { lookupKey?: string; priceId?: string };
-      if (ref.lookupKey && price.lookup_key === ref.lookupKey) return plan.key;
-      if (ref.priceId && price.id === ref.priceId) return plan.key;
-    }
-  }
-  if (metadataPlanKey && ctx.plansByKey.has(metadataPlanKey)) return metadataPlanKey;
-  return null;
-}
+import { BillingError, isStripeError, wrapStripeError } from './errors.js';
+import { listAll } from './paging.js';
+import { subscriptionPlanKey } from './plans.js';
+import { recordPurchaseFromSession, sessionUserAndPlan } from './purchases.js';
 
 /**
  * API 2025-03-31.basil 起 current_period_end 从 Subscription 移到了 SubscriptionItem。
@@ -40,16 +30,20 @@ export async function syncStripeToDb(ctx: BillingContext, stripeCustomerId: stri
     return;
   }
 
-  const subs = await ctx.stripe.subscriptions.list({
-    customer: stripeCustomerId,
-    status: 'all',
-    limit: 10,
-    expand: ['data.items.data.price'],
-  });
+  const subs = await listAll((startingAfter) =>
+    ctx.stripe.subscriptions.list({
+      customer: stripeCustomerId,
+      status: 'all',
+      limit: 100,
+      ...(startingAfter ? { starting_after: startingAfter } : {}),
+    }),
+  );
 
-  for (const sub of subs.data) {
-    const price = sub.items.data[0]?.price;
-    const planKey = resolvePlanKey(ctx, price, sub.metadata?.planKey);
+  for (const sub of subs) {
+    const planKey = subscriptionPlanKey(ctx, sub);
+    if (!planKey) {
+      ctx.logger.warn('billing.sync.plan_unresolved', { subscriptionId: sub.id, stripeCustomerId });
+    }
     await ctx.storage.upsertSubscription({
       stripeSubscriptionId: sub.id,
       userId,
@@ -61,42 +55,56 @@ export async function syncStripeToDb(ctx: BillingContext, stripeCustomerId: stri
     });
   }
 
-  // 结构化日志：记录 sync 详细结果
-  const activeCount = subs.data.filter(s => s.status === 'active' || s.status === 'trialing').length;
+  const activeCount = subs.filter((s) => s.status === 'active' || s.status === 'trialing').length;
   ctx.logger.info('billing.sync.completed', {
     stripeCustomerId,
     userId,
-    totalSubscriptions: subs.data.length,
+    totalSubscriptions: subs.length,
     activeSubscriptions: activeCount,
   });
 }
 
+export interface SyncCheckoutSessionOptions {
+  /** 当前登录用户。提供后会校验该会话属于此用户(成功回跳页必传,防止用别人的 session_id 触发同步) */
+  userId?: string;
+}
+
 /**
  * 成功回跳页兜底:按 checkout session id 同步。
- * 订阅 → syncStripeToDb;买断 → 落 purchase(幂等)。权益授予依然以 webhook 为准,这里只是防延迟。
+ * 订阅 → syncStripeToDb;买断 → 落 purchase(幂等,且仅在资金已到账时)。
+ * 权益授予依然以 webhook 为准,这里只是防延迟。
  */
-export async function syncCheckoutSession(ctx: BillingContext, sessionId: string): Promise<void> {
+export async function syncCheckoutSession(
+  ctx: BillingContext,
+  sessionId: string,
+  options?: SyncCheckoutSessionOptions,
+): Promise<{ recorded: boolean }> {
   if (!/^cs_[a-zA-Z0-9_]+$/.test(sessionId)) {
-    throw new BillingError('invalid_plan', '非法的 checkout session id');
+    throw new BillingError('invalid_request', '非法的 checkout session id');
   }
-  const session = await ctx.stripe.checkout.sessions.retrieve(sessionId);
+  let session;
+  try {
+    session = await ctx.stripe.checkout.sessions.retrieve(sessionId);
+  } catch (err) {
+    // 格式合法但不存在 → 404,而不是把 Stripe 的 resource_missing 当成 502
+    if (isStripeError(err) && err.code === 'resource_missing') {
+      throw new BillingError('not_found', `checkout 会话不存在:${sessionId}`);
+    }
+    throw wrapStripeError(err, '查询 checkout 会话失败');
+  }
+
+  const { userId } = sessionUserAndPlan(session);
+  if (options?.userId && userId !== options.userId) {
+    throw new BillingError('forbidden', '该 checkout 会话不属于当前用户');
+  }
+
   if (session.status !== 'complete') {
     ctx.logger.info('billing.sync.session_not_complete', { sessionId, status: session.status });
-    return;
+    return { recorded: false };
   }
 
-  const userId = session.metadata?.userId ?? session.client_reference_id ?? null;
-  const planKey = session.metadata?.planKey ?? null;
+  const purchase = await recordPurchaseFromSession(ctx, session);
   const customerId = typeof session.customer === 'string' ? session.customer : session.customer?.id;
-
-  if (session.mode === 'payment' && userId && planKey) {
-    await ctx.storage.insertPurchase({
-      stripeSessionId: session.id,
-      userId,
-      planKey,
-      amountTotal: session.amount_total ?? 0,
-      currency: session.currency ?? 'usd',
-    });
-  }
   if (customerId) await syncStripeToDb(ctx, customerId);
+  return { recorded: purchase?.recorded ?? false };
 }
